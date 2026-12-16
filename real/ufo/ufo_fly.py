@@ -41,6 +41,10 @@ if WIFI8K:
     APP_MODE_OFF = bytes.fromhex("4277")
     SEND_PERIOD = 1.0 / getattr(dcfg, "SEND_HZ", 25)
     TAKEOFF_THR = int(getattr(dcfg, "TAKEOFF_THR", 200))
+    CAMERA = getattr(dcfg, "CAMERA", "front")
+    # 06 01 = front / first; 06 02 = bottom / second (KY UFO / E88 family)
+    CAM_SELECT = b"\x06\x01" if CAMERA != "bottom" else b"\x06\x02"
+    VIDEO_ROTATE = int(getattr(dcfg, "VIDEO_ROTATE", 180))
 else:
     IP = dcfg.UFO_IP
     PORT = dcfg.UFO_CONTROL_PORT
@@ -51,6 +55,9 @@ else:
     APP_MODE_ON = APP_MODE_OFF = None
     SEND_PERIOD = 0.05
     TAKEOFF_THR = 128
+    CAMERA = "front"
+    CAM_SELECT = b"\x06\x01"
+    VIDEO_ROTATE = 90  # UFO sensor mounted on its side
 
 AMOUNTS = {1: 35, 2: 70, 3: 120}
 FENCE_PX = 170
@@ -143,11 +150,22 @@ class Drone:
         if WIFI8K and APP_MODE_ON is not None:
             try:
                 self.sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
+                self.sock.sendto(CAM_SELECT, (IP, PORT))
                 self.app_mode = True
             except OSError:
                 pass
         threading.Thread(target=self._loop, daemon=True).start()
         self.ensure_ping_monitor()
+
+    def select_camera(self, which=None):
+        """which: 'front' | 'bottom' | None (use drone_config.CAMERA)."""
+        which = which or CAMERA
+        pkt = b"\x06\x01" if which != "bottom" else b"\x06\x02"
+        try:
+            self.sock.sendto(pkt, (IP, PORT))
+            print(f"camera select: {which} ({pkt.hex(' ')})")
+        except OSError as e:
+            print(f"camera select failed: {e}")
 
     def note_stick_request(self):
         """Call after updating sticks so TX can detect overwrite-before-send."""
@@ -593,15 +611,31 @@ class Video:
         else:
             self._loop_ufo_rtsp()
 
+    def _orient(self, image):
+        rot = VIDEO_ROTATE % 360
+        if rot == 90:
+            return cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+        if rot == 180:
+            return cv2.rotate(image, cv2.ROTATE_180)
+        if rot == 270:
+            return cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return image
+
     def _loop_wifi8k_mjpeg(self):
-        """MJPEG over UDP VIDEO_PORT; same socket sends app-mode 42 76."""
+        """MJPEG over UDP VIDEO_PORT; app-mode 42 76 + camera select on control port."""
         buf = bytearray()
+        logged_size = False
         while not self.stop.is_set():
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(0.5)
+            ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             n, t0 = 0, time.time()
             try:
                 sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
+                try:
+                    ctl.sendto(CAM_SELECT, (IP, PORT))
+                except OSError:
+                    pass
                 while not self.stop.is_set():
                     t_read0 = time.monotonic()
                     try:
@@ -609,6 +643,7 @@ class Video:
                     except (socket.timeout, OSError):
                         try:
                             sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
+                            ctl.sendto(CAM_SELECT, (IP, PORT))
                         except OSError:
                             pass
                         continue
@@ -629,6 +664,11 @@ class Video:
                         image = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
                         if image is None:
                             continue
+                        image = self._orient(image)
+                        if not logged_size:
+                            h, w = image.shape[:2]
+                            print(f"video: {w}x{h}  camera={CAMERA}  rotate={VIDEO_ROTATE}")
+                            logged_size = True
                         decode_t = t_read1
                         inter = 0.0
                         if self._last_decode_t is not None:
@@ -645,6 +685,7 @@ class Video:
                             self.fps, n, t0 = n / (time.time() - t0), 0, time.time()
             finally:
                 sock.close()
+                ctl.close()
             time.sleep(0.3)
 
     def _loop_ufo_rtsp(self):
@@ -661,8 +702,7 @@ class Video:
                 t_read1 = time.monotonic()
                 if not ok:
                     break
-                # UFO camera sensor is mounted on its side.
-                image = cv2.rotate(f, cv2.ROTATE_90_CLOCKWISE)
+                image = self._orient(f)
                 decode_t = t_read1
                 inter = 0.0
                 if self._last_decode_t is not None:

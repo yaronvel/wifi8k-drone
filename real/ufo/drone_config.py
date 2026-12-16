@@ -23,6 +23,11 @@ TAKEOFF_THR = 200
 # Minimum absolute thr that spins props on this airframe (approx)
 SPIN_MIN_THR = 173
 
+# Camera: "front" -> UDP 06 01 on control port; "bottom" -> 06 02
+CAMERA = "front"
+# Display orientation after decode: 0 | 90 | 180 | 270 (clockwise)
+VIDEO_ROTATE = 180
+
 # --- Legacy WIFI-UFO (PROFILE = "ufo") ---
 UFO_IP = "192.168.1.1"
 UFO_CONTROL_PORT = 7099

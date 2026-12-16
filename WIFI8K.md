@@ -3,7 +3,12 @@
 This repo is `cave-drone-gz` (wall-hover-roll-push + main UI) adapted for the
 **WIFI_8K_W488b11** drone (UDP 8090 control, UDP 8080 MJPEG), not the old WIFI-UFO stack.
 
-Config: `real/ufo/drone_config.py` (`DRONE_SSID`, `DRONE_IP`, `TAKEOFF_THR`, …).
+Config: `real/ufo/drone_config.py` (`DRONE_SSID`, `DRONE_IP`, `TAKEOFF_THR`,
+`CAMERA=front`, `VIDEO_ROTATE=180`, …).
+
+**Video quality:** the WiFi feed is typically **VGA MJPEG** over UDP 8080 — “4K/HD”
+on the box is marketing. Scaling the window up does not add detail. The console
+prints the real `WxH` once the first frame arrives.
 
 ## One-time setup
 
