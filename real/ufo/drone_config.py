@@ -20,7 +20,7 @@ VIDEO_PORT = 8080
 SEND_HZ = 25
 # Absolute throttle used for the takeoff pulse (0..254, center 128).
 # Console can override live via the "גז המראה" control (also sets wall climb = thr−128).
-TAKEOFF_THR = 220
+TAKEOFF_THR = 168  # = center 128 + 40
 # Minimum absolute thr that spins props on this airframe (approx)
 SPIN_MIN_THR = 173
 

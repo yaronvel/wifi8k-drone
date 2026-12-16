@@ -40,6 +40,10 @@ if WIFI8K:
     KEEPALIVE = bytes.fromhex("aa80800080008055")
     APP_MODE_ON = bytes.fromhex("4276")
     APP_MODE_OFF = bytes.fromhex("4277")
+    # The drone streams video to whichever socket sent 42 76 last. While Video's receiver
+    # runs it must be the only sender, or the stream is redirected to the control socket.
+    VIDEO_RX_ACTIVE = threading.Event()
+    VIDEO_RX_TIMEOUT_S = 0.2
     SEND_PERIOD = 1.0 / getattr(dcfg, "SEND_HZ", 25)
     TAKEOFF_THR = int(getattr(dcfg, "TAKEOFF_THR", 200))
     CAMERA = getattr(dcfg, "CAMERA", "front")
@@ -62,6 +66,8 @@ else:
     TAKEOFF, LAND, EMERG, CALIB, UNLOCK = 0x01, 0x02, 0x04, 0x80, 0x20
     KEEPALIVE = b"\x08\x01"
     APP_MODE_ON = APP_MODE_OFF = None
+    VIDEO_RX_ACTIVE = threading.Event()
+    VIDEO_RX_TIMEOUT_S = 0.5
     SEND_PERIOD = 0.05
     TAKEOFF_THR = 128
     CAMERA = "front"
@@ -159,7 +165,7 @@ class Drone:
         self.stop = threading.Event()
         self._pinger_started = False
         self.app_mode = False
-        if WIFI8K and APP_MODE_ON is not None:
+        if WIFI8K and APP_MODE_ON is not None and not VIDEO_RX_ACTIVE.is_set():
             try:
                 self.sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
                 self.sock.sendto(CAM_SELECT, (IP, PORT))
@@ -358,7 +364,12 @@ class Drone:
                     pkt = KEEPALIVE
             tx_ok = False
             try:
-                if WIFI8K and APP_MODE_ON is not None and (now - last_app > 2):
+                if (
+                    WIFI8K
+                    and APP_MODE_ON is not None
+                    and not VIDEO_RX_ACTIVE.is_set()
+                    and now - last_app > 2
+                ):
                     self.sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
                     self.app_mode = True
                     last_app = now
@@ -555,6 +566,7 @@ class Video:
         self.decoded_size = None  # (w, h) straight out of cv2.imdecode
         self.oriented_size = None  # (w, h) after VIDEO_ROTATE
         self.native_sample_path = None
+        self.video_rx_timeouts = 0  # recv gaps > VIDEO_RX_TIMEOUT_S (42 76 re-sent each time)
         self._mjpeg = None
         if WIFI8K:
             self._mjpeg = Wifi8kMjpegAssembler(
@@ -614,6 +626,7 @@ class Video:
         out["camera_oriented_size"] = self.oriented_size
         out["camera_video_rotate"] = VIDEO_ROTATE
         out["camera_native_sample"] = self.native_sample_path
+        out["camera_video_rx_timeouts"] = self.video_rx_timeouts
         if self._mjpeg is not None:
             out.update(self._mjpeg.stats())
         return out
@@ -678,9 +691,16 @@ class Video:
         self._mjpeg = asm
         logged_size = False
         stats_t = time.time()
+        VIDEO_RX_ACTIVE.set()
+        try:
+            self._wifi8k_rx(asm, logged_size, stats_t)
+        finally:
+            VIDEO_RX_ACTIVE.clear()
+
+    def _wifi8k_rx(self, asm, logged_size, stats_t):
         while not self.stop.is_set():
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(0.5)
+            sock.settimeout(VIDEO_RX_TIMEOUT_S)
             ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             n, t0 = 0, time.time()
             try:
@@ -694,6 +714,7 @@ class Video:
                     try:
                         chunk, _ = sock.recvfrom(65535)
                     except (socket.timeout, OSError):
+                        self.video_rx_timeouts += 1
                         try:
                             sock.sendto(APP_MODE_ON, (IP, VIDEO_PORT))
                             ctl.sendto(CAM_SELECT, (IP, PORT))
