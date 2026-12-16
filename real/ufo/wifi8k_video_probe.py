@@ -88,14 +88,23 @@ def probe(ip, vport, cport, seconds, strict, save, cam, native_dir):
     naive_frames = naive_concat_extract(raw_log)
     naive_polluted = 0
     naive_decoded = 0
-    for nf in naive_frames:
-        # Header pollution: any non-first packet header appears inside JPEG.
-        for d in raw_log[1:20]:
-            if len(d) >= 8 and d[:8] in nf[2:-2]:
-                naive_polluted += 1
-                break
-        if cv2.imdecode(np.frombuffer(nf, dtype=np.uint8), cv2.IMREAD_COLOR) is not None:
-            naive_decoded += 1
+    # libjpeg prints "Corrupt JPEG data" for these on fd 2; they are expected, so mute them.
+    saved_fd2 = os.dup(2)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 2)
+    try:
+        for nf in naive_frames:
+            # Header pollution: any non-first packet header appears inside JPEG.
+            for d in raw_log[1:20]:
+                if len(d) >= 8 and d[:8] in nf[2:-2]:
+                    naive_polluted += 1
+                    break
+            if cv2.imdecode(np.frombuffer(nf, dtype=np.uint8), cv2.IMREAD_COLOR) is not None:
+                naive_decoded += 1
+    finally:
+        os.dup2(saved_fd2, 2)
+        os.close(saved_fd2)
+        os.close(devnull)
 
     s = asm.stats()
     print("--- proper assembler ---")
