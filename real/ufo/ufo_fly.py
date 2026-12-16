@@ -552,6 +552,9 @@ class Video:
         self.frames_overwritten = 0
         self._interframe_ms = deque(maxlen=120)
         self._read_ms = deque(maxlen=120)
+        self.decoded_size = None  # (w, h) straight out of cv2.imdecode
+        self.oriented_size = None  # (w, h) after VIDEO_ROTATE
+        self.native_sample_path = None
         self._mjpeg = None
         if WIFI8K:
             self._mjpeg = Wifi8kMjpegAssembler(
@@ -607,9 +610,31 @@ class Video:
             "camera_latest_frame_id": None if latest is None else int(latest.frame_id),
             "camera_latest_decode_t": None if latest is None else float(latest.decode_t),
         }
+        out["camera_decoded_size"] = self.decoded_size
+        out["camera_oriented_size"] = self.oriented_size
+        out["camera_video_rotate"] = VIDEO_ROTATE
+        out["camera_native_sample"] = self.native_sample_path
         if self._mjpeg is not None:
             out.update(self._mjpeg.stats())
         return out
+
+    def save_native_sample(self, out_dir):
+        """Copy of the first incoming JPEG, byte-for-byte, into out_dir (None if no frame yet)."""
+        if self._mjpeg is None:
+            return None
+        return self._mjpeg.save_native_sample(out_dir)
+
+    def _save_native_once(self, asm):
+        out_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "flights", "native_incoming"
+        )
+        try:
+            self.native_sample_path = asm.save_native_sample(
+                out_dir, stem=time.strftime("%Y%m%d-%H%M%S")
+            )
+            print(f"video: original incoming JPEG saved: {self.native_sample_path}")
+        except OSError as e:
+            print(f"video: native sample save failed: {e!r}")
 
     def _publish(self, image, decode_t, read_duration_ms, interframe_ms):
         with self._lock:
@@ -685,13 +710,22 @@ class Video:
                     image_ok = image is not None
                     if not asm.note_decode(assembled, image_ok):
                         continue
+                    dh, dw = image.shape[:2]
                     image = self._orient(image)
+                    oh, ow = image.shape[:2]
+                    self.decoded_size = (dw, dh)
+                    self.oriented_size = (ow, oh)
                     if not logged_size:
-                        h, w = image.shape[:2]
+                        sof = asm.native_last or {}
                         print(
-                            f"video: {w}x{h}  camera={CAMERA}  rotate={VIDEO_ROTATE}  "
-                            f"strict={asm.strict}"
+                            f"video: jpeg_sof={sof.get('width')}x{sof.get('height')} "
+                            f"q~{sof.get('quality_est')} {sof.get('sampling')}  "
+                            f"decoded={dw}x{dh}  after_rotate={ow}x{oh}  "
+                            f"camera={CAMERA} cam_select={CAM_SELECT.hex() if CAM_SELECT else '-'}  "
+                            f"rotate={VIDEO_ROTATE}  strict={asm.strict}  "
+                            f"hdr_byte7={asm.header_byte7}"
                         )
+                        self._save_native_once(asm)
                         logged_size = True
                     decode_t = t_read1
                     inter = 0.0

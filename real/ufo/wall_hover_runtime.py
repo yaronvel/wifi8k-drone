@@ -963,6 +963,11 @@ def run_control_loop(
                     cam_sum.update(dict(video.camera_stats() or {}))
                 except Exception as e:
                     cam_sum["camera_stats_error"] = repr(e)
+            if hasattr(video, "save_native_sample"):
+                try:
+                    cam_sum["camera_native_sample_flight"] = video.save_native_sample(out)
+                except Exception as e:
+                    cam_sum["camera_native_sample_error"] = repr(e)
             cam_sum["camera_frames_consumed"] = int(
                 getattr(vision, "frames_consumed", 0) or 0
             )

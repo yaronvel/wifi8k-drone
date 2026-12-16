@@ -91,6 +91,74 @@ def jpeg_markers_ok(jpeg: bytes) -> bool:
     )
 
 
+# IJG standard luminance table (Annex K), natural order. Used only to estimate quality.
+_STD_LUMA_Q = (
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+)
+
+
+def _ijg_quality(qtable: List[int]) -> Optional[int]:
+    """Estimate libjpeg quality (1..100) from a 64-entry luminance table (order-independent sum)."""
+    if len(qtable) != 64:
+        return None
+    scale = 100.0 * sum(qtable) / sum(_STD_LUMA_Q)
+    q = (200.0 - scale) / 2.0 if scale <= 100.0 else 5000.0 / scale
+    return max(1, min(100, int(round(q))))
+
+
+def jpeg_sof_info(jpeg: bytes) -> Optional[Dict[str, object]]:
+    """Native size of an incoming JPEG from its SOF header, without decoding.
+
+    -> {width, height, components, sampling, progressive, quality_est} or None.
+    """
+    if len(jpeg) < 4 or jpeg[0] != 0xFF or jpeg[1] != 0xD8:
+        return None
+    i, n = 2, len(jpeg)
+    luma_q: Optional[List[int]] = None
+    while i + 4 <= n:
+        if jpeg[i] != 0xFF:
+            i += 1
+            continue
+        m = jpeg[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m in (0x01, 0xD8) or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        if m in (0xD9, 0xDA):
+            break
+        seg = struct.unpack_from(">H", jpeg, i + 2)[0]
+        body = jpeg[i + 4 : i + 2 + seg]
+        if m == 0xDB and luma_q is None:
+            j = 0
+            while j < len(body):
+                pq, tq = body[j] >> 4, body[j] & 15
+                width = 2 if pq else 1
+                vals = body[j + 1 : j + 1 + 64 * width]
+                if tq == 0 and len(vals) == 64 * width:
+                    luma_q = list(vals) if width == 1 else list(struct.unpack(">64H", vals))
+                j += 1 + 64 * width
+        elif m in (0xC0, 0xC1, 0xC2, 0xC3) and len(body) >= 6:
+            h, w = struct.unpack_from(">HH", body, 1)
+            nc = body[5]
+            comps = [body[6 + 3 * k : 9 + 3 * k] for k in range(nc)]
+            sampling = "x".join(f"{c[1] >> 4}{c[1] & 15}" for c in comps if len(c) == 3)
+            return {
+                "width": int(w),
+                "height": int(h),
+                "components": int(nc),
+                "sampling": sampling,
+                "progressive": m == 0xC2,
+                "quality_est": _ijg_quality(luma_q) if luma_q else None,
+            }
+        i += 2 + seg
+    return None
+
+
 def wrap_delta(prev: int, cur: int, modulus: int = 256) -> int:
     """Unsigned forward distance on a wrapping counter (0..modulus-1)."""
     return (cur - prev) % modulus
@@ -123,6 +191,16 @@ class Wifi8kMjpegAssembler:
         self._sizes: Deque[int] = deque(maxlen=300)
         self._valid_times: Deque[float] = deque(maxlen=120)
         self._header_hex_samples: Deque[str] = deque(maxlen=8)
+        self.frames_no_eof = 0
+        # Native stream format from each JPEG's own SOF/DQT (no decode).
+        self.native_formats: Dict[str, int] = {}
+        self.native_last: Optional[Dict[str, object]] = None
+        self.header_byte7: Dict[str, int] = {}
+        # First assembled frame exactly as received (+ its raw datagrams), for offline proof.
+        self.first_jpeg: Optional[bytes] = None
+        self.first_datagrams: List[bytes] = []
+        self.first_meta: Optional[Dict[str, object]] = None
+        self._cur_raw: List[bytes] = []
 
         self._cur_sn: Optional[int] = None
         self._last_sn: Optional[int] = None  # last frame SN that started (for gap detect)
@@ -138,6 +216,7 @@ class Wifi8kMjpegAssembler:
     def reset_frame(self) -> None:
         self._cur_sn = None
         self._buf.clear()
+        self._cur_raw = []
         self._pkts = 0
         self._frag_hints.clear()
         self._seen_eof = False
@@ -165,6 +244,8 @@ class Wifi8kMjpegAssembler:
             return None
         if len(self._header_hex_samples) < self._header_hex_samples.maxlen:
             self._header_hex_samples.append(raw[:HEADER_LEN].hex())
+        b7 = f"{raw[7]:02x}"
+        self.header_byte7[b7] = self.header_byte7.get(b7, 0) + 1
 
         finished: Optional[AssembledJpeg] = None
         if self._cur_sn is None:
@@ -201,6 +282,8 @@ class Wifi8kMjpegAssembler:
 
         self._frag_hints.append(meta.frag_hint)
         self._buf.extend(meta.payload)
+        if self.first_jpeg is None:
+            self._cur_raw.append(bytes(raw))
         self._pkts += 1
 
         if meta.is_eof:
@@ -223,11 +306,32 @@ class Wifi8kMjpegAssembler:
             self.frames_bad_markers += 1
         if self._claimed_len is not None and not length_ok:
             self.frames_length_mismatch += 1
+        if not self._seen_eof:
+            self.frames_no_eof += 1
         if complete:
             self.frames_complete += 1
         else:
             self.frames_incomplete += 1
         self._sizes.append(len(jpeg))
+        sof = jpeg_sof_info(jpeg)
+        if sof is not None:
+            key = f"{sof['width']}x{sof['height']} q{sof['quality_est']} {sof['sampling']}"
+            self.native_formats[key] = self.native_formats.get(key, 0) + 1
+            self.native_last = sof
+            if self.first_jpeg is None:
+                self.first_jpeg = jpeg
+                self.first_datagrams = list(self._cur_raw)
+                self.first_meta = dict(
+                    sof,
+                    frame_sn=int(self._cur_sn),
+                    bytes=len(jpeg),
+                    complete=complete,
+                    markers_ok=markers,
+                    length_ok=length_ok,
+                    claimed_len=self._claimed_len,
+                    seen_eof=self._seen_eof,
+                    packets=self._pkts,
+                )
         out = AssembledJpeg(
             frame_sn=int(self._cur_sn),
             jpeg=jpeg,
@@ -327,7 +431,42 @@ class Wifi8kMjpegAssembler:
             "mjpeg_frame_bytes_max": max(sizes) if sizes else None,
             "mjpeg_valid_fps": round(self.effective_fps(), 2),
             "mjpeg_header_samples": list(self._header_hex_samples),
+            "mjpeg_header_byte7": dict(self.header_byte7),
+            "mjpeg_frames_no_eof": self.frames_no_eof,
+            "mjpeg_native_formats": dict(self.native_formats),
+            "mjpeg_native_width": None if not self.native_last else self.native_last["width"],
+            "mjpeg_native_height": None if not self.native_last else self.native_last["height"],
+            "mjpeg_native_quality_est": None
+            if not self.native_last
+            else self.native_last["quality_est"],
+            "mjpeg_first_frame": self.first_meta,
         }
+
+    def save_native_sample(self, out_dir: str, stem: str = "native_incoming") -> Optional[str]:
+        """Write the first incoming JPEG byte-for-byte (no decode / re-encode) + its datagrams.
+
+        <stem>.jpg            assembled JPEG exactly as the drone sent it
+        <stem>.datagrams.bin  raw UDP payloads of that frame, each prefixed with u16 LE length
+        <stem>.txt            SOF size / quality estimate / integrity flags / per-datagram anatomy
+        """
+        if self.first_jpeg is None:
+            return None
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, stem + ".jpg")
+        with open(path, "wb") as f:
+            f.write(self.first_jpeg)
+        with open(os.path.join(out_dir, stem + ".datagrams.bin"), "wb") as f:
+            for d in self.first_datagrams:
+                f.write(struct.pack("<H", len(d)))
+                f.write(d)
+        with open(os.path.join(out_dir, stem + ".txt"), "w", encoding="utf-8") as f:
+            for k, v in (self.first_meta or {}).items():
+                f.write(f"{k}={v}\n")
+            f.write(f"native_formats_seen={self.native_formats}\n")
+            f.write(f"header_byte7_counts={self.header_byte7}\n")
+            for i, d in enumerate(self.first_datagrams):
+                f.write(f"dgram {i:02d} len={len(d)} hdr={d[:8].hex()} tail={d[-8:].hex()}\n")
+        return path
 
 
 def build_fragment_packet(

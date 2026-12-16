@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Live measurement of WIFI_8K UDP MJPEG integrity (no motors / no flight control).
+"""Live measurement of WIFI_8K UDP MJPEG integrity + native format (no motors / no flight control).
 
   cd real/ufo && source .venv/bin/activate
-  WIFI8K_SAVE_JPEG=/tmp/wifi8k_jpg python wifi8k_video_probe.py --seconds 8 --strict
+  python wifi8k_video_probe.py --seconds 8 --strict
+  python wifi8k_video_probe.py --sweep            # compare camera-select variants
 
 Compares proper header-aware reassembly against the old naive concat path on the
-same datagrams, and prints packet/frame statistics.
+same datagrams, prints packet/frame statistics, the native size/quality read from
+each incoming JPEG's SOF/DQT headers (before any decode), and saves the first
+incoming JPEG byte-for-byte under --native-dir.
 """
 from __future__ import annotations
 
@@ -25,33 +28,32 @@ from wifi8k_mjpeg import (
 )
 
 APP_MODE_ON = bytes.fromhex("4276")
-CAM_SELECT = (
-    b"\x06\x01" if getattr(dcfg, "CAMERA", "front") != "bottom" else b"\x06\x02"
-)
+APP_MODE_OFF = bytes.fromhex("4277")
+CAM_SELECTS = {"front": b"\x06\x01", "bottom": b"\x06\x02", "none": None}
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Probe WIFI_8K MJPEG UDP integrity")
-    ap.add_argument("--seconds", type=float, default=8.0)
-    ap.add_argument("--strict", action="store_true")
-    ap.add_argument("--save", default=os.environ.get("WIFI8K_SAVE_JPEG", ""))
-    args = ap.parse_args()
-
-    ip = dcfg.DRONE_IP
-    vport = dcfg.VIDEO_PORT
-    cport = dcfg.CONTROL_PORT
-    save = args.save.strip() or None
-    asm = Wifi8kMjpegAssembler(strict=args.strict, save_dir=save, save_max=60)
+def probe(ip, vport, cport, seconds, strict, save, cam, native_dir):
+    cam_select = CAM_SELECTS[cam]
+    asm = Wifi8kMjpegAssembler(strict=strict, save_dir=save, save_max=60)
     raw_log = []
+    decoded_sizes = {}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.5)
     ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    t_end = time.time() + args.seconds
-    print(f"probing {ip}:{vport} for {args.seconds}s  strict={args.strict} save={save or '-'}")
-    try:
+    t_end = time.time() + seconds
+    print(
+        f"probing {ip}:{vport} for {seconds}s  cam={cam} "
+        f"({cam_select.hex() if cam_select else 'no select'})  strict={strict} save={save or '-'}"
+    )
+
+    def kick():
         sock.sendto(APP_MODE_ON, (ip, vport))
+        if cam_select:
+            ctl.sendto(cam_select, (ip, cport))
+
+    try:
         try:
-            ctl.sendto(CAM_SELECT, (ip, cport))
+            kick()
         except OSError:
             pass
         while time.time() < t_end:
@@ -59,8 +61,7 @@ def main() -> int:
                 chunk, _ = sock.recvfrom(65535)
             except (socket.timeout, OSError):
                 try:
-                    sock.sendto(APP_MODE_ON, (ip, vport))
-                    ctl.sendto(CAM_SELECT, (ip, cport))
+                    kick()
                 except OSError:
                     pass
                 continue
@@ -72,8 +73,15 @@ def main() -> int:
             img = cv2.imdecode(
                 np.frombuffer(assembled.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
             )
+            if img is not None:
+                key = f"{img.shape[1]}x{img.shape[0]}"
+                decoded_sizes[key] = decoded_sizes.get(key, 0) + 1
             asm.note_decode(assembled, img is not None)
     finally:
+        try:
+            sock.sendto(APP_MODE_OFF, (ip, vport))
+        except OSError:
+            pass
         sock.close()
         ctl.close()
 
@@ -92,10 +100,7 @@ def main() -> int:
     s = asm.stats()
     print("--- proper assembler ---")
     for k in sorted(s):
-        if k == "mjpeg_header_samples":
-            print(f"  {k}: {s[k]}")
-        else:
-            print(f"  {k}: {s[k]}")
+        print(f"  {k}: {s[k]}")
     print("--- naive concat on same datagrams (first batch) ---")
     print(f"  datagrams_sampled: {len(raw_log)}")
     print(f"  naive_frames: {len(naive_frames)}")
@@ -103,8 +108,7 @@ def main() -> int:
     print(f"  naive_frames_imdecode_ok: {naive_decoded}")
     if not raw_log:
         print("no packets received — join the drone WiFi first")
-        return 2
-    # Show first packet header anatomy.
+        return None
     p0 = raw_log[0]
     meta = parse_packet(p0)
     print("--- first packet ---")
@@ -114,7 +118,58 @@ def main() -> int:
             f"  sn={meta.frame_sn} eof={meta.is_eof} frag_hint={meta.frag_hint} "
             f"payload_len={len(meta.payload)} starts_soi={meta.payload[:2] == bytes([0xFF, 0xD8])}"
         )
-    return 0
+    sample = asm.save_native_sample(os.path.join(native_dir, cam))
+    print("--- native format ---")
+    print(f"  jpeg_sof_formats: {s['mjpeg_native_formats']}")
+    print(f"  opencv_decoded_sizes: {decoded_sizes}")
+    print(f"  header_byte7: {s['mjpeg_header_byte7']}")
+    print(f"  original_jpeg_saved: {sample}")
+    return {
+        "cam": cam,
+        "sof": s["mjpeg_native_formats"],
+        "decoded": decoded_sizes,
+        "byte7": s["mjpeg_header_byte7"],
+        "bytes_p50": s["mjpeg_frame_bytes_p50"],
+        "fps": s["mjpeg_valid_fps"],
+        "sample": sample,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Probe WIFI_8K MJPEG UDP integrity / native format")
+    ap.add_argument("--seconds", type=float, default=8.0)
+    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--save", default=os.environ.get("WIFI8K_SAVE_JPEG", ""))
+    ap.add_argument(
+        "--cam",
+        choices=sorted(CAM_SELECTS),
+        default="bottom" if getattr(dcfg, "CAMERA", "front") == "bottom" else "front",
+        help="camera-select packet sent to the control port (none = like the official app capture)",
+    )
+    ap.add_argument("--sweep", action="store_true", help="run none, front, bottom in turn")
+    ap.add_argument("--native-dir", default="/tmp/wifi8k_native")
+    args = ap.parse_args()
+
+    save = args.save.strip() or None
+    cams = ["none", "front", "bottom"] if args.sweep else [args.cam]
+    results = []
+    for i, cam in enumerate(cams):
+        if i:
+            time.sleep(1.5)  # let 42 77 take effect before the next variant
+        r = probe(
+            dcfg.DRONE_IP, dcfg.VIDEO_PORT, dcfg.CONTROL_PORT,
+            args.seconds, args.strict, save, cam, args.native_dir,
+        )
+        if r:
+            results.append(r)
+    if len(cams) > 1:
+        print("=== sweep summary ===")
+        for r in results:
+            print(
+                f"  cam={r['cam']:<6} sof={r['sof']} decoded={r['decoded']} "
+                f"byte7={r['byte7']} bytes_p50={r['bytes_p50']} fps={r['fps']}"
+            )
+    return 0 if results else 2
 
 
 if __name__ == "__main__":
