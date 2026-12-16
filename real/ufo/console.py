@@ -1161,7 +1161,8 @@ class H(BaseHTTPRequestHandler):
                     fr = video.frame
                     if fr is not None and fr is not prev:
                         prev = fr
-                        ok, buf = cv2.imencode(".jpg", cv2.resize(fr, (640, 480)), [cv2.IMWRITE_JPEG_QUALITY, 75])
+                        # Keep native capture size — do not force 640x480 (that crushed quality).
+                        ok, buf = cv2.imencode(".jpg", fr, [cv2.IMWRITE_JPEG_QUALITY, 90])
                         if ok:
                             b = buf.tobytes()
                             self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b + b"\r\n")
