@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Rob1 · מבחן העמוד</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@500;700;800&family=Assistant:wght@400;600;700&display=swap">
+<style>
+/* Rob1's test sheet: how it thinks (top), a score strip, then one card per test with its video. */
+:root{
+  --bg:#f3f5fb; --surface:#ffffff; --ink:#14203a; --muted:#5b6782; --line:#dde3f0;
+  --night:#14234a; --gold:#c9962b; --sky:#3d6fd6; --sky-soft:#e6eefc;
+  --ok:#1f8a5b; --ok-soft:#e1f4ea; --bad:#b23a55; --bad-soft:#fbe6eb; --mid:#8a5a12; --mid-soft:#fbf0dc;
+  --display:"Rubik","Segoe UI",Arial,sans-serif; --body:"Assistant","Segoe UI",Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0c1426; --surface:#131f38; --ink:#e8edf8; --muted:#9aa7c4; --line:#24324f;
+  --night:#0a1330; --gold:#e2b24c; --sky:#8fb0ff; --sky-soft:#1a2a4d;
+  --ok:#5fd19b; --ok-soft:#123326; --bad:#f08aa1; --bad-soft:#3a1822; --mid:#f0c06a; --mid-soft:#33280f; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0c1426; --surface:#131f38; --ink:#e8edf8; --muted:#9aa7c4; --line:#24324f;
+  --night:#0a1330; --gold:#e2b24c; --sky:#8fb0ff; --sky-soft:#1a2a4d;
+  --ok:#5fd19b; --ok-soft:#123326; --bad:#f08aa1; --bad-soft:#3a1822; --mid:#f0c06a; --mid-soft:#33280f; color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--body);font-size:17px;line-height:1.55}
+.wrap{max-width:920px;margin:0 auto;padding:0 max(16px,env(safe-area-inset-left,0px)) 48px max(16px,env(safe-area-inset-right,0px))}
+header{background:var(--night);color:#fff;padding:34px 0 26px}
+header .wrap{padding-bottom:0}
+h1{font-family:var(--display);font-weight:800;font-size:clamp(30px,6vw,46px);line-height:1.1;margin:0}
+h1 .g{color:#e2b24c}
+.lede{margin:10px 0 0;color:#c8d3ee;max-width:64ch}
+.back{display:inline-block;margin-top:12px;color:#c8d3ee;font-size:15px}
+.score{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+.score div{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:8px 14px;min-width:96px}
+.score b{display:block;font-family:var(--display);font-size:26px;line-height:1.1}
+.score span{font-size:13.5px;color:#c8d3ee}
+.speed{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:16px;color:#c8d3ee;font-size:15px}
+.speed button{font:inherit;font-weight:700;font-size:15px;min-width:48px;padding:4px 11px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.06);color:#fff;cursor:pointer}
+.speed button.on{background:#e2b24c;border-color:#e2b24c;color:#14234a}
+main{display:grid;gap:22px;margin-top:26px}
+.logic{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+.logic h2,.card h2{font-family:var(--display);font-weight:700;font-size:21px;margin:0;line-height:1.3}
+.logic p{margin:8px 0 0;color:var(--muted)}
+.logic ol{margin:10px 0 0;padding-inline-start:22px}
+.logic li{margin:4px 0}
+.logic li b{color:var(--ink)}
+.logic .sens{margin-top:10px;font-size:15px;color:var(--muted)}
+.grid{display:grid;gap:18px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.head{padding:14px 18px 10px;display:flex;gap:12px;align-items:flex-start}
+.num{flex:none;width:40px;height:40px;border-radius:10px;display:grid;place-items:center;font-family:var(--display);font-weight:800;background:var(--sky-soft);color:var(--sky)}
+.head p{margin:2px 0 0;color:var(--muted);font-size:15px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chip{font-size:13.5px;font-weight:600;border-radius:999px;padding:2px 10px;background:var(--bg);color:var(--muted);border:1px solid var(--line)}
+.chip.ok{background:var(--ok-soft);color:var(--ok);border-color:transparent}
+.chip.bad{background:var(--bad-soft);color:var(--bad);border-color:transparent}
+.chip.mid{background:var(--mid-soft);color:var(--mid);border-color:transparent}
+video{display:block;width:100%;height:auto;background:#000;aspect-ratio:1152/700}
+.why{padding:10px 18px 14px;margin:0;color:var(--muted);font-size:15px}
+footer{margin-top:22px;color:var(--muted);font-size:14px}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1><span class="g">Rob1</span> · מבחן העמוד</h1>
+    <p class="lede">מערה של 17.5 מ׳ ברוחב 2.4 מ׳, עם עמוד באמצע הדרך. Rob1 צריך לעקוף את העמוד, להגיע לקיר בסוף ולנחות, בלי GPS ובלי מפה. הדגש כאן הוא הפיזיקה: מה הרוח שהרחפן עצמו יוצר עושה לו במקום סגור. בסרטון רואים את זה בזמן אמת.</p>
+    <a class="back" href="./">→ לתפריט הרחפנים</a>
+    <div class="score" id="score"></div>
+    <div class="speed" role="group" aria-label="מהירות ניגון"><span>מהירות הסרטונים:</span>
+      <button data-rate="1">×1</button><button data-rate="2">×2</button><button data-rate="3">×3</button><button data-rate="5">×5</button><button data-rate="10">×10</button></div>
+  </div>
+</header>
+<div class="wrap">
+<main>
+  <section class="logic">
+    <h2>איך Rob1 חושב</h2>
+    <p>אין לו מפה ואין לו GPS. 50 פעם בשנייה הוא מקבל 9 מרחקים עם רעש ואת כיוון המצפן, מחליט על מהירות וסיבוב, ו־PX4 מבצע. PX4 מעריך את המיקום שלו לפי מצלמה כלפי מטה ולייזר.</p>
+    <ol>
+      <li><b>גובה:</b> המדחפים 60 ס״מ מעל הרצפה, או באמצע בין הרצפה לתקרה אם התקרה נמוכה.</li>
+      <li><b>מרכז:</b> זז הצידה לכיוון האמצע, לפי ההפרש בין המרחק משמאל למרחק מימין.</li>
+      <li><b>כיוון:</b> שומר על האף לאורך הקירות. שני חיישני האלכסון של כל צד מראים אם האף מסובב, והוא מתקן רק כששני הקירות מסכימים.</li>
+      <li><b>מהירות:</b> 1 מ׳ בשנייה, ו־0.35 כשצר. מאט כשיש משהו קרוב מלפנים או כשהוא לא במרכז.</li>
+      <li><b>פנייה:</b> אם יש קיר מלפנים ואלכסון אחד רואה הרבה יותר רחוק, המערה פונה לשם. הוא מתקדם עד מטר מהקיר, מסתובב במקום עד שהמסדרון החדש ישר לפניו, וממשיך.</li>
+      <li><b>מכשול:</b> אם משהו קרוב מלפנים אבל שני האלכסונים רואים רחוק, זה עמוד ולא קיר. הוא זז הצידה, לצד שיש בו יותר מקום.</li>
+      <li><b>בליטה בצד:</b> אם אלכסון של צד אחד קצר פתאום, הוא מתרחק ממנו עוד לפני שהוא מגיע אליו.</li>
+      <li><b>הצצה:</b> כשמשהו קרוב מלפנים, הוא עוצר ומסובב את האף 25° לכל צד לפי המצפן. אם הדרך נפתחת בשני הצדדים, זה מכשול והוא עוקף בצד הרחב. אם היא נפתחת רק בצד אחד, המערה פונה והוא מסתובב לשם. אם היא לא נפתחת בכלל, זה קיר.</li>
+      <li><b>סוף:</b> הוא נוחת רק על קיר שהצצה אישרה.</li>
+    </ol>
+  </section>
+
+  <section class="logic" id="sensors">
+    <h2>החיישנים של Rob1</h2>
+    <p>Rob1 עצמו משתמש רק בחיישנים האלה. אין לו מצלמה, מפה, GPS או מיקום אמיתי. הכול מגיע עם רעש.</p>
+    <ol>
+      <li><b>7 קרני מרחק אופקיות</b> ממרכז הרחפן, בגובה הגוף: קדימה, שמאלה, ימינה, ו־4 אלכסונים של 45° (קדימה־שמאל, קדימה־ימין, אחורה־שמאל, אחורה־ימין). הטווח 4 מטר, 50 פעם בשנייה. קרן אחורית יש, אבל Rob1 לא משתמש בה. קרני האלכסון מתחילות 42 ס״מ מהמרכז, מעבר לקצות המדחפים, כי הן עוברות לאורך הזרועות.</li>
+      <li><b>רצפה ותקרה:</b> קרן כלפי מטה וקרן כלפי מעלה מכל אחד מ־4 המנועים. Rob1 מקבל את המרחק הקטן ביותר מהמדחפים לרצפה ולתקרה.</li>
+      <li><b>כיוון (מצפן ו־IMU):</b> הכיוון ש־PX4 מעריך. Rob1 משתמש בו רק כדי להציץ ולשמור כיוון בזמן עקיפה.</li>
+      <li><b>מרחק שטס:</b> לפי הערכת המיקום של PX4, שזוחלת כי אין GPS. משמש רק כדי לדעת כמה זמן לעקוף מכשול.</li>
+    </ol>
+    <p><b>הרעש בכל קריאת מרחק:</b> סטייה רגילה (גאוסית) של 1.5 ס״מ ועוד 1% מהמרחק. 2% מהקריאות לא חוזרות בכלל, ו־0.5% חוזרות עם מרחק קצר ושגוי. באבק עד 30% יותר קריאות לא חוזרות. Rob1 מסנן כל קריאה בחציון של 5 קריאות אחרונות, ומחזיק את הערך האחרון עד 0.3 שנייה כשקריאה חסרה.</p>
+    <p class="sens"><b>מה PX4 משתמש בו כדי לטוס</b> (לא Rob1 ישירות): IMU (מד תאוצה וג׳ירו ב־250 הרץ, עם רעש), מצפן, ברומטר, מצלמת Optical Flow כלפי מטה (100×100 פיקסלים, 50 הרץ) ולייזר נקודתי כלפי מטה (LW20). אין GPS: ה־EKF2 של PX4 מנווט לפי ה־Flow והלייזר. כדי שה־Flow יעבוד, הרצפה בסימולציה מכוסה בטקסטורת סלעים בניגודיות גבוהה, כי מעל רצפה חלקה ה־Flow לא רואה כלום.</p>
+  </section>
+
+  <section class="logic" id="physics">
+    <h2>הנחות היסוד על הפיזיקה</h2>
+    <ol>
+      <li><b>מנוע הפיזיקה:</b> Gazebo Harmonic עם DART, בצעד של 4 אלפיות שנייה (250 פעם בשנייה). גוף קשיח, כוח משיכה 9.8, התנגשויות ומגע.</li>
+      <li><b>הרחפן:</b> הדגם הרשמי של PX4, ה־x500: 2 ק״ג, 4 מנועים על זרועות של 24.6 ס״מ, מדחפים של 28 ס״מ, כך שקצה המדחף 38.6 ס״מ מהמרכז. הדחף מכל מדחף פרופורציוני לריבוע מהירות הסיבוב. את המנועים מחשב התוסף הרשמי של Gazebo (MulticopterMotorModel), כולל ההשהיה של המנוע.</li>
+      <li><b>בקר הטיסה:</b> PX4 v1.16 אמיתי (SITL), אותו קוד שרץ על בקר אמיתי. Rob1 שולח לו מהירות וקצב סיבוב, ו־PX4 מחשב את הפקודות למנועים.</li>
+      <li><b>פגיעה:</b> מדחף שנוגע במשהו נשבר ומפסיק לדחוף, והרחפן נופל. זה נחשב התרסקות ופסילה.</li>
+    </ol>
+  </section>
+
+  <section class="logic" id="aero">
+    <h2>הנחות היסוד על הרוח שהרחפן יוצר</h2>
+    <p>מנוע הפיזיקה לא מחשב אוויר בכלל, אין בו זרימה (CFD). לכן ההשפעות של הרוח מהמדחפים ליד משטחים מחושבות בתוסף שכתבנו, CaveAero, לפי נוסחאות מהספרות. <b>המקדמים עוד לא כוילו מול רחפן אמיתי.</b> אלה ערכים התחלתיים מהמאמרים.</p>
+    <ol>
+      <li><b>אפקט קרקע</b> (Cheeseman ו־Bennett, 1955): ליד הרצפה הדחף של כל מדחף גדל פי 1/(1−(R/4z)²), כש־R הוא רדיוס המדחף (14 ס״מ) ו־z המרחק מהרצפה. מוגבל לפי 1.4 לכל היותר. בגובה הטיסה (כ־60 ס״מ) התוספת זניחה, פחות מ־0.4%.</li>
+      <li><b>אפקט תקרה</b> (Sanchez-Cuevas ושותפיו, 2017): מתחת לתקרה הדחף גדל פי 1/(1−(R/z)²/6.9), עד פי 1.6. מתחת לתקרה נמוכה זה מושך את הרחפן כלפי מעלה.</li>
+      <li><b>יניקה לקיר:</b> ליד קיר הרחפן נמשך אליו בכוח של 8% מהדחף כפול (R/d)², כש־d הוא המרחק מהקיר. הכוח נעלם במרחק של 6 רדיוסים (84 ס״מ) ומוגבל ל־25% מהדחף. זו הנחה פרמטרית ולא נוסחה מבוססת.</li>
+      <li><b>מערבולות:</b> במקום סגור האוויר שחוזר מהקירות מטלטל את הרחפן. זה מחושב ככוח אקראי של עד 6% מהדחף וכמומנט סיבוב אקראי, שמשתנים לאט (כל 0.08 שנייה בממוצע), ועוצמתם גדלה ככל שהמשטחים קרובים יותר (עד 8 רדיוסים, 1.1 מ׳). כך נוצרת, למשל, הסטייה בכיוון שראינו במעברים צרים.</li>
+      <li><b>אבק:</b> ליד הרצפה (פחות מ־1.1 מ׳) ובדחף גבוה הרוח מעלה אבק, בין 0 ל־1. האבק מעוור את חיישני המרחק, עד 30% יותר קריאות שלא חוזרות. האבק עצמו לא מוצג, ולא משפיע על הדחף.</li>
+      <li><b>מה לא מחושב:</b> רוח חיצונית או זרם אוויר במערה, השפעה של המדחפים זה על זה, רוח שנשאבת לפתחים ושינויי צפיפות האוויר. גם הרחפן הוא x500 ולא הרחפן 7 אינץ׳ שבתכנון.</li>
+    </ol>
+    <p class="sens">השלב הבא כדי שזה יהיה מדויק: לכייל את המקדמים מול לוגים של רחפן אמיתי, לפי ריחוף ליד רצפה, תקרה וקיר.</p>
+  </section>
+  <section class="logic" id="fixes">
+    <h2>כמה תיקונים נדרשו כדי לעבור את העמוד</h2>
+    <p>עד ההצלחה היו בערך 15 ריצות על המבחן הזה, ורובן נכשלו. כל כישלון חשף בעיה אחרת. נדרשו <b>13 תיקונים ב־Rob1</b> (הלוגיקה) ו־<b>5 תיקונים בסימולציה</b>, כדי שהפיזיקה והשיפוט יהיו אמיתיים.</p>
+    <div class="tw" style="overflow-x:auto">
+    <table style="width:100%;border-collapse:collapse;font-size:15px">
+      <tr style="color:var(--muted);text-align:right"><th style="padding:6px">#</th><th style="padding:6px">מה קרה</th><th style="padding:6px">התיקון ב־Rob1</th></tr>
+      <tr><td>1</td><td>מחיישן קדמי אחד עמוד נראה בדיוק כמו קיר. Rob1 זיהה את העמוד רק מ־40 ס״מ, וחשב שזו פנייה.</td><td><b>הצצה:</b> עוצר ומסובב את האף 25° לכל צד.</td></tr>
+      <tr><td>2</td><td>PX4 איטי בסיבוב: במקום 25° יצאו בערך 5°, ו־Rob1 לא ראה מעבר לעמוד.</td><td>מסתובב לפי <b>המצפן</b> עד שמגיע באמת ל־±25°.</td></tr>
+      <tr><td>3</td><td>שני הצדדים נפתחו, והוא בחר בצד הצר (9 ס״מ מרווח במקום 32).</td><td>מחשב את <b>המקום בכל צד</b>: המרחק לקיר פחות המרחק לקצה העמוד.</td></tr>
+      <tr><td>4</td><td>כלל "התרחק מבליטה" רץ באמצע ההצצה ודחף את הרחפן הצידה.</td><td>בזמן הצצה <b>שום כלל אחר לא רץ</b>.</td></tr>
+      <tr><td>5</td><td>אחרי ההצצה האף נשאר מסובב ב־16°, וה"צד" נהיה אלכסון, ישר לתוך הקיר.</td><td>שומר את <b>הכיוון שהיה לפני ההצצה</b> בזמן העקיפה.</td></tr>
+      <tr><td>6</td><td>ההחלקה הצידה נמדדה בזמן, והזמן הלך על יישור האף. הוא זז רק 6 ס״מ במקום 60.</td><td>מחליק לפי <b>חיישן המרחק בצד</b> ולא לפי זמן.</td></tr>
+      <tr><td>7</td><td>"החלק עד 60 ס״מ מהקיר" השאיר מרווח קטן, והוא נסחף לקיר.</td><td>מכוון <b>לאמצע הפער</b> בין העמוד לקיר ונשאר שם.</td></tr>
+      <tr><td>8</td><td>המעבר ליד העמוד נמדד בזמן ונגמר מטר לפני הסוף. הוא חזר למרכז ישר לתוך העמוד.</td><td>אורך המעבר נמדד לפי <b>המרחק שטס</b>.</td></tr>
+      <tr><td>9</td><td>קריאה קצרה ושגויה של החיישן הקדמי הפעילה הצצה, והוא החליק לקיר.</td><td>מגיב רק למכשול שנראה <b>0.4 שנייה ברציפות</b>, ומודד שוב אחרי ההצצה.</td></tr>
+      <tr><td>10</td><td>"פתוח בצד אחד" ו"פתוח בשני הצדדים" נראו לו אותו דבר.</td><td>שני צדדים: <b>מכשול</b>, עוקף. צד אחד: <b>פנייה</b>. אף צד: <b>קיר</b>.</td></tr>
+      <tr><td>11</td><td>האבק הטעה את מצלמת ה־Flow: PX4 "עמד במקום" אבל נסחף לקיר והתרסק.</td><td><b>רפלקס התרחקות</b> מקירות לפי חיישני המרחק בלבד, בלי לסמוך על המצלמה.</td></tr>
+      <tr><td>12</td><td>מאותה סיבה נסחף מטר קדימה לעבר העמוד בזמן ההצצה.</td><td>מחזיק מקום לפי <b>חיישן המרחק האחורי</b> בזמן ההצצה.</td></tr>
+      <tr><td>13</td><td>קריאה רועשת אחת של אלכסון "הוכיחה" פנייה, והוא הסתובב סביב העמוד ונגע בו.</td><td>מתחיל פנייה רק כשהסימן <b>מחזיק חצי שנייה</b>.</td></tr>
+    </table>
+    </div>
+    <p style="margin-top:14px"><b>5 התיקונים בסימולציה</b> (כדי שההצלחה תהיה אמיתית):</p>
+    <ol>
+      <li><b>קרני האלכסון מדדו את הרחפן עצמו:</b> הן עוברות לאורך הזרועות, אז החיישן האחורי־אלכסוני הראה 26 ס״מ תמיד. עכשיו הן מתחילות מעבר לקצות המדחפים.</li>
+      <li><b>כל מדחף נבדק כדיסק מלא:</b> בסימולציה המדחף הוא מוט דק שמסתובב לאט פי 10, ויכול לחמוק ליד העמוד. מדחף אמיתי מכסה דיסק ויפגע.</li>
+      <li><b>השיפוט לפי המרחק מקצה המדחף:</b> קודם השיפוט הניח שהרחפן הוא עיגול. הוא קרא "נגיעה" ל־6 ס״מ מרווח בצד, ופספס חפיפה אמיתית ליד העמוד. עכשיו נגיעה היא פחות מ־2 ס״מ, ומבחן עם נגיעה לא עובר.</li>
+      <li><b>אבק שהמצלמה רואה באמת:</b> חלקיקים שזזים מתחת לרחפן, ו־PX4 מקבל מהירות שגויה כמו במציאות.</li>
+      <li><b>שובל:</b> האוויר המעורבל נשאר ודועך במשך כ־20 שניות.</li>
+    </ol>
+  </section>
+
+  <section class="logic" id="panel">
+    <h2>מה רואים בסרטון</h2>
+    <ol>
+      <li><b>מבט מלמעלה:</b> המפה עוקבת אחרי הרחפן.
+        <ul>
+          <li><b>נקודות בצבע חול:</b> האבק שהרוח מעלה ומפזרת החוצה.</li>
+          <li><b>ריבועים כחולים:</b> האוויר שהרחפן ערבל בדרך (השובל), דועך לאט, בערך תוך 20 שניות.</li>
+          <li><b>חץ סגול:</b> הכוח מהמערבולות.</li>
+          <li><b>חץ כתום:</b> המשיכה לקיר. אורך החץ: חצי מטר לכל ניוטון.</li>
+        </ul></li>
+      <li><b>מבט מהצד:</b> קווים כחולים זזים הם הרוח מהמדחפים (downwash). היא יורדת לרצפה ומתפזרת לאורכה, ואיתה האבק.</li>
+      <li><b>השיפוט:</b> "closest prop gap" הוא המרחק מקצה המדחף הקרוב ביותר למכשול, נמדד מכל מדחף. פחות מ־2 ס״מ נחשב נגיעה, ומבחן עם נגיעה לא עובר. מדחף שנכנס למכשול נשבר והרחפן נופל.</li>
+      <li><b>פאנל AIR &amp; PHYSICS</b> מימין, בזמן אמת:
+        <ul>
+          <li><b>dust:</b> כמה אבק באוויר: מה שהרוח מעלה עכשיו, ועוד אבק שעדיין מרחף בשובל. מעל 15% חלקיקי אבק מרחפים מתחת לרחפן, ומצלמת ה־Flow רואה אותם.</li>
+          <li><b>old wake:</b> אוויר סוער שנשאר ממעבר קודם באותו מקום. הוא נוסף לטלטולים (בטיסה ישרה קדימה הוא 0).</li>
+          <li><b>turbulence:</b> הכוח האקראי מהאוויר שחוזר מהקירות.</li>
+          <li><b>wall pull:</b> המשיכה לקיר.</li>
+          <li><b>ceiling lift / ground lift:</b> כמה הדחף גדל ליד התקרה וליד הרצפה.</li>
+          <li><b>flow error:</b> ההפרש בין המהירות ש־PX4 חושב שיש לו (לפי מצלמת ה־Flow) לבין המהירות האמיתית. אבק שזז מתחת למצלמה מטעה אותה. באדום: מעל 0.2 מ׳ בשנייה.</li>
+        </ul></li>
+    </ol>
+  </section>
+  <div id="final"></div>
+  <div class="grid" id="tests"></div>
+  <div id="blind"></div>
+</main>
+<footer>הקוד בריפו הפרטי cave-drone-gz: Rob1 נמצא ב־scripts/rob1.py והמבחנים ב־worlds/gen_worlds.py.</footer>
+</div>
+<script>
+var rate = 2;
+try { rate = +localStorage.getItem('cave-rate') || 2; } catch (e) {}
+function applyRate() {
+  document.querySelectorAll('video').forEach(function (v) { v.defaultPlaybackRate = rate; v.playbackRate = rate; });
+  document.querySelectorAll('.speed button').forEach(function (b) { b.classList.toggle('on', +b.dataset.rate === rate); });
+}
+document.querySelectorAll('.speed button').forEach(function (b) {
+  b.addEventListener('click', function () { rate = +b.dataset.rate; try { localStorage.setItem('cave-rate', rate); } catch (e) {} applyRate(); });
+});
+['play', 'loadedmetadata'].forEach(function (ev) {
+  document.addEventListener(ev, function (e) { if (e.target.tagName === 'VIDEO') e.target.playbackRate = rate; }, true);
+});
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+fetch('tests/results.json', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (data) {
+  var res = data.results || [];
+  var pass = res.filter(function (t) { return t.finished; }).length;
+  var crash = res.filter(function (t) { return t.crashed; }).length;
+  var sc = document.getElementById('score');
+  [[pass + '/' + res.length, 'עבר'], [crash, 'התרסק'], [res.length - pass - crash, 'נתקע / לא סיים']].forEach(function (x) {
+    var d = el('div'); d.appendChild(el('b', null, x[0])); d.appendChild(el('span', null, x[1])); sc.appendChild(d);
+  });
+  var f = data.final;
+  if (f) {
+    var fc = el('section', 'card');
+    var fh = el('div', 'head'); fh.appendChild(el('div', 'num', '★'));
+    var fd = el('div');
+    fd.appendChild(el('h2', null, 'המבחן הגדול: המנהרה המפותלת, 75 מטר'));
+    fd.appendChild(el('p', null, 'כל המכשולים ברצף: עיקול 45°, מעבר צר באורך 10 מ׳, פנייה 90° ימינה, תקרה נמוכה (1.0 מ׳), פנייה 90° שמאלה, אולם עם עמוד, וקיר בסוף.'));
+    var fch = el('div', 'chips');
+    fch.appendChild(el('span', f.finished ? 'chip ok' : (f.crashed ? 'chip bad' : 'chip mid'), f.finished ? 'עבר' : (f.crashed ? 'התרסק' : 'לא סיים')));
+    if (f.time_s != null) fch.appendChild(el('span', 'chip', Math.floor(f.time_s / 60) + ':' + String(Math.round(f.time_s % 60)).padStart(2, '0') + ' דקות טיסה'));
+    if (f.progress_m != null) fch.appendChild(el('span', 'chip', f.progress_m + ' מתוך ' + f.length_m + ' מ׳'));
+    if (f.closest_wall_m != null) fch.appendChild(el('span', 'chip', 'הכי קרוב לקיר: ' + Math.round(f.closest_wall_m * 100) + ' ס״מ'));
+    fch.appendChild(el('span', 'chip', (f.touches || 0) + ' נגיעות'));
+    fd.appendChild(fch); fh.appendChild(fd); fc.appendChild(fh);
+    if (f.video) { var fv = el('video'); fv.controls = true; fv.preload = 'metadata'; fv.src = 'tests/' + f.video; fc.appendChild(fv); }
+    if (f.note) fc.appendChild(el('p', 'why', f.note));
+    document.getElementById('final').appendChild(fc);
+  }
+  var g = document.getElementById('tests');
+  res.forEach(function (t, i) {
+    var c = el('section', 'card');
+    var h = el('div', 'head'); h.appendChild(el('div', 'num', String(i + 1)));
+    var hd = el('div'); hd.appendChild(el('h2', null, t.title)); hd.appendChild(el('p', null, t.desc));
+    var ch = el('div', 'chips');
+    if (t.error) ch.appendChild(el('span', 'chip bad', 'הסימולציה לא עלתה'));
+    else if (t.finished) ch.appendChild(el('span', 'chip ok', 'עבר בלי לגעת'));
+    else if (t.crashed) ch.appendChild(el('span', 'chip bad', 'התרסק'));
+    else if (t.reached_end) ch.appendChild(el('span', 'chip bad', 'הגיע לסוף, אבל נגע'));
+    else ch.appendChild(el('span', 'chip mid', 'לא סיים'));
+    if (t.time_s != null) ch.appendChild(el('span', 'chip', t.time_s + ' שניות'));
+    if (t.progress_m != null) ch.appendChild(el('span', 'chip', 'הגיע ל־' + t.progress_m + ' מתוך ' + t.length_m + ' מ׳'));
+    if (t.closest_prop_gap_m != null) ch.appendChild(el('span', 'chip', 'הכי קרוב: קצה מדחף ' + Math.round(t.closest_prop_gap_m * 100) + ' ס״מ ממכשול'));
+    if (t.touches) ch.appendChild(el('span', 'chip', t.touches + ' נגיעות'));
+    hd.appendChild(ch); h.appendChild(hd); c.appendChild(h);
+    if (t.video) { var v = el('video'); v.controls = true; v.preload = 'metadata'; v.src = 'tests/' + t.video; c.appendChild(v); }
+    if (t.note) c.appendChild(el('p', 'why', t.note));
+    g.appendChild(c);
+  });
+  // blind tests (at the end): a cave Rob1 never saw, Rob1 not changed for it
+  (data.blind || []).forEach(function (t) {
+    var c = el('section', 'card');
+    var h = el('div', 'head'); h.appendChild(el('div', 'num', '?'));
+    var hd = el('div'); hd.appendChild(el('h2', null, t.title)); hd.appendChild(el('p', null, t.desc));
+    var ch = el('div', 'chips');
+    if (t.finished) ch.appendChild(el('span', 'chip ok', 'עבר בלי לגעת'));
+    else if (t.crashed) ch.appendChild(el('span', 'chip bad', 'התרסק'));
+    else if (t.reached_end) ch.appendChild(el('span', 'chip bad', 'הגיע לסוף, אבל נגע'));
+    else ch.appendChild(el('span', 'chip mid', 'לא סיים'));
+    if (t.time_s != null) ch.appendChild(el('span', 'chip', t.time_s + ' שניות'));
+    if (t.progress_m != null) ch.appendChild(el('span', 'chip', 'הגיע ל־' + t.progress_m + ' מתוך ' + t.length_m + ' מ׳'));
+    if (t.closest_prop_gap_m != null) ch.appendChild(el('span', 'chip', 'הכי קרוב: קצה מדחף ' + Math.round(t.closest_prop_gap_m * 100) + ' ס״מ ממכשול'));
+    if (t.touches) ch.appendChild(el('span', 'chip', t.touches + ' נגיעות'));
+    hd.appendChild(ch); h.appendChild(hd); c.appendChild(h);
+    if (t.video) { var v = el('video'); v.controls = true; v.preload = 'metadata'; v.src = 'tests/' + t.video; c.appendChild(v); }
+    if (t.note) c.appendChild(el('p', 'why', t.note));
+    var box = document.getElementById('blind');
+    if (!box.firstChild) {
+      var hh = el('h2', null, 'מבחן עיוור'); hh.style.cssText = 'font-family:var(--display);margin:8px 2px 0';
+      box.appendChild(hh);
+      box.appendChild(el('p', null, 'מסלול ש־Rob1 לא ראה אף פעם, ו־Rob1 לא שונה לפניו. כאן רואים אם הוא באמת יודע לטוס, או רק עבר את המבחן שעליו תוקן.'));
+    }
+    box.appendChild(c);
+  });
+  applyRate();
+}).catch(function () { document.getElementById('tests').appendChild(el('p', null, 'אין עדיין תוצאות.')); });
+</script>
+</body>
+</html>

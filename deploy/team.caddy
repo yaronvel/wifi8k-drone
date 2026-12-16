@@ -1,0 +1,9 @@
+# The drone TEAM site (Ori, Yaron, Gal): plans and documents to share with the whole group.
+# Kept apart from cave.* on purpose: that site has the tunnel sim, which is not shared with Gal yet.
+drones.16-76-185-174.sslip.io {
+	encode gzip
+	header Strict-Transport-Security "max-age=31536000"
+	header Cache-Control "no-cache"
+	root * /srv/drones-team
+	file_server
+}

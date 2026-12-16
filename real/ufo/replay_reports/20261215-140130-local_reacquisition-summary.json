@@ -1,0 +1,13 @@
+{
+  "flight": "/home/yaron/Projects/cave-drone-gz/real/ufo/results/20261215/20261215-140130-wallhover",
+  "baseline_sha": "2187725b",
+  "frame_count": 0,
+  "recording_present": false,
+  "config": {
+    "LOCAL_MIN_RESET_INTERVAL_S": 1.5,
+    "TRACK_LOST_LAND_S": 1.0,
+    "contradiction": "reset_interval_gt_absolute_watchdog"
+  },
+  "gap_report": "/home/yaron/Projects/cave-drone-gz/real/ufo/results/20261215/local_reacquisition_replay/REPLAY_GAP.md",
+  "conclusion": "Recording absent \u2014 wrote gap report + synthetic timeline; activation blocked by LOCAL_MIN_RESET_INTERVAL_S before land."
+}

@@ -1,0 +1,63 @@
+# V0 parameters for ArduCopter 4.5/4.6: indoors, NO GPS, MicoAir MTF-01 (flow + 8 m range finder),
+# Raspberry Pi on a UART running v0.py. Load in Mission Planner: Config > Full Parameter List >
+# Load from file, compare, write, REBOOT. Then run `python3 v0.py check` on the Pi.
+#
+# !! Port numbers are examples: SERIAL1 = MTF-01, SERIAL2 = Pi. Change them to the UARTs the two are
+#    really wired to on Gal's flight controller (TELEM1/TELEM2/...). Everything else stays.
+#
+# MTF-01 (ArduPilot wiki "MicoAir MTF-01"): set the sensor's output to "mav-apm" in MicoAssistant
+# first, and on ArduPilot 4.5+ change its mav_id to 200 (any value other than 1), or it is not seen.
+SERIAL1_PROTOCOL,1
+SERIAL1_BAUD,115
+SERIAL1_OPTIONS,1024
+FLOW_TYPE,5
+RNGFND1_TYPE,10
+RNGFND1_MAX,8
+RNGFND1_MIN,0.01
+RNGFND1_ORIENT,25
+#
+# Raspberry Pi (v0.py) on its own UART, MAVLink2 at 921600
+SERIAL2_PROTOCOL,2
+SERIAL2_BAUD,921
+#
+# EKF3 without GPS: horizontal velocity from optical flow, height from the barometer
+# (POSZ=1 baro: the range finder also sees furniture; it is still used for landing and terrain),
+# yaw from the compass. No horizontal position source (POSXY=0): position is dead-reckoned from flow.
+AHRS_EKF_TYPE,3
+EK3_ENABLE,1
+EK3_SRC1_POSXY,0
+EK3_SRC1_VELXY,5
+EK3_SRC1_POSZ,1
+EK3_SRC1_VELZ,0
+EK3_SRC1_YAW,1
+GPS1_TYPE,0
+#
+# Arming without GPS (keep the other checks)
+ARMING_CHECK,1
+#
+# Guided: a velocity command expires after 3 s -> if the Pi or v0.py dies, the drone stops and holds
+GUID_TIMEOUT,3
+#
+# Failsafes: bad EKF -> LAND; low battery -> LAND (no RTL without GPS); radio loss -> LAND
+FS_EKF_ACTION,1
+FS_EKF_THRESH,0.8
+BATT_FS_LOW_ACT,1
+BATT_FS_CRT_ACT,1
+FS_THR_ENABLE,3
+#
+# Indoor speed / height limits (manual LOITER flight by the pilot)
+LOIT_SPEED,100
+PILOT_SPEED_UP,50
+PILOT_SPEED_DN,40
+LAND_SPEED,30
+#
+# Mode switch: one position must be GUIDED (4) for v0.py, one LOITER (5), one LAND (9).
+# Example for a 3-position switch on channel 5; match Gal's radio:
+FLTMODE_CH,5
+FLTMODE1,5
+FLTMODE4,4
+FLTMODE6,9
+#
+# Logs (stage 6 calibration): the default LOG_BITMASK already logs IMU, flow (OF), range finder
+# (RFND) and EKF (XKF*). Do not lower it; .bin files are on the SD card after each flight.
+LOG_DISARMED,0

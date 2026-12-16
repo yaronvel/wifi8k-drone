@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>תוכנית עבודה – רחפן אוטונומי</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --ink: #1f2328; --muted: #5d6470; --line: #e2e0da;
+    --accent: #1f6feb; --done: #1a7f37; --now: #bf8700; --next: #6e7781;
+    --yaron: #8250df; --gal: #0a7d6b; --ori: #cf222e; --claude: #1f6feb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --card: #171b21; --ink: #e6e8eb; --muted: #9aa3ad; --line: #2a3038;
+      --accent: #58a6ff; --done: #3fb950; --now: #d29922; --next: #8b949e;
+      --yaron: #b392f0; --gal: #39c5a7; --ori: #ff7b72; --claude: #58a6ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Arial, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.7rem; margin: 0 0 4px; }
+  h2 { font-size: 1.2rem; margin: 32px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 12px 0; }
+  .goal { border-inline-start: 4px solid var(--accent); }
+  .pill { display: inline-block; font-size: .78rem; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+          border: 1px solid currentColor; margin-inline-start: 6px; white-space: nowrap; }
+  .done { color: var(--done); } .now { color: var(--now); } .next { color: var(--next); }
+  .who { font-weight: 700; }
+  .y { color: var(--yaron); } .g { color: var(--gal); } .o { color: var(--ori); } .c { color: var(--claude); }
+  .phase { display: grid; grid-template-columns: 44px 1fr; gap: 12px; }
+  .num { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+         background: var(--bg); border: 2px solid var(--line); }
+  .phase h3 { margin: 2px 0 6px; font-size: 1.05rem; }
+  .phase ul { margin: 6px 0; padding-inline-start: 20px; }
+  .crit { color: var(--muted); font-size: .92rem; margin-top: 6px; }
+  .crit b { color: var(--ink); }
+  .roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .roles .card { margin: 0; }
+  .roles h3 { margin: 0 0 6px; font-size: 1.05rem; }
+  .roles ul { margin: 0; padding-inline-start: 18px; }
+  table { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  th, td { text-align: start; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .scroll { overflow-x: auto; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: .88em; background: var(--bg);
+         padding: 1px 5px; border-radius: 5px; direction: ltr; unicode-bidi: embed; }
+  .foot { color: var(--muted); font-size: .85rem; margin-top: 28px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>תוכנית עבודה – רחפן אוטונומי לבית</h1>
+  <p class="sub">עודכן 3.12.2026 · אורי, ירון, גל</p>
+
+  <h2 style="margin-top:8px">על מה כל אחד עובד עכשיו</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>מי</th><th>שלב</th><th>מה</th><th>סטטוס</th></tr>
+      <tr><td class="who y">ירון</td><td>1</td><td>תיקון ה-ESCAPE (בלימה ליד קיר), בדיקה ב-2D ואז ב-Gazebo</td><td><span class="pill now">בעבודה</span></td></tr>
+      <tr><td class="who g">גל</td><td>2</td><td>הרכבת V0: ArduPilot + MTF-01 + Pi, מתג LOITER/GUIDED. דגם בקר הטיסה – כבר עכשיו אם אפשר</td><td><span class="pill now">בעבודה</span></td></tr>
+      <tr><td class="who o">אורי</td><td>3</td><td>סקריפט V0 בדוק בסימולציה של ArduPilot + פרמטרים לגל. <b>הסקריפט מוכן ועבר בסימולציה</b>; הפרמטרים מחכים לדגם בקר הטיסה מגל</td><td><span class="pill now">כמעט</span></td></tr>
+      <tr><td class="who o">אורי</td><td>4</td><td>מועד לזום של מתקן הקיבוע, כש-2 ו-3 מוכנים</td><td><span class="pill next">מחכה</span></td></tr>
+    </table>
+    <p class="crit" style="margin:8px 0 0">סיימתם? תגידו לאורי – הטבלה מתעדכנת כאן, באותו לינק.</p>
+  </div>
+
+  <div class="card goal">
+    <b>המטרה כרגע: לא להתרסק.</b> לא כיסוי ולא מהירות.
+    קודם מוכיחים שהקוד שלנו שולט ברחפן אמיתי בבטחה (V0), ורק אז מעלים את המוח של ירון לרחפן עם ליידר.
+  </div>
+
+  <h2>איפה אנחנו היום</h2>
+  <div class="card">
+    <ul>
+      <li><b>האלגוריתם של ירון</b> (מעקב קירות, דלתות, ESCAPE) עובד בסימולציה ה-2D שלו, על מפת הדירה שלו.</li>
+      <li><b>היום:</b> אותו קוד בדיוק, בלי שינוי, רץ גם על מנוע פיזיקה אמיתי (PX4 + Gazebo), באותה מפה ובזמן אמת.
+        הוא ממריא, נצמד לקיר ועובר דלתות.</li>
+      <li><b>הממצא הראשון:</b> מצב ESCAPE מתחיל ב-19–20 ס"מ מהקיר, והגבול הוא 18 ס"מ.
+        ב-2D הרחפן עוצר מיד; עם פיזיקה אמיתית הוא צריך יותר מרחק בלימה ומתרסק.</li>
+      <li><b>גל:</b> יש לו MTF-01 (optical flow + מד מרחק לרצפה) ורחפן ArduPilot.</li>
+    </ul>
+  </div>
+
+  <h2>השלבים</h2>
+
+  <div class="card phase">
+    <div class="num">1</div>
+    <div>
+      <h3>תיקון המוח <span class="pill now">עכשיו</span></h3>
+      <span class="who y">ירון</span>
+      <ul>
+        <li>ESCAPE מוקדם יותר (בערך 30 ס"מ), או האטה ככל שמתקרבים לקיר.</li>
+        <li>בדיקה מהירה ב-2D, ואז אותו קובץ על Gazebo.</li>
+        <li>הלוג של כל ריצה מראה בכל צעד מרחק מהקיר ומהירות אמיתית: שם רואים איפה לא הספיק לבלום.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> אין תלות – מתחילים עכשיו. צריך: למזג את ה-branch claude/gazebo-backend, ולהריץ את Gazebo (אצל ירון אחרי התקנה, או אצל אורי שכבר מותקן).</div>
+      <div class="crit"><b>גמור כש:</b> הרחפן עובר את כל הדירה ב-Gazebo בלי להתרסק, בכמה ריצות ברצף.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">2</div>
+    <div>
+      <h3>הרכבת הרחפן ל-V0 <span class="pill now">עכשיו</span></h3>
+      <span class="who g">גל</span>
+      <ul>
+        <li>רחפן ArduPilot + MTF-01. <b>בלי ליידר</b> בשלב הזה.</li>
+        <li>מחשב קטן על הרחפן (Raspberry Pi) מחובר לבקר בחוט (UART) – עליו ירוץ הקוד שלנו.</li>
+        <li>בשלט: מתג מצבים עם LOITER ו-GUIDED.</li>
+        <li>כיול רגיל ובדיקת ריחוף ידני ב-LOITER.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> אין תלות – מתחילים עכשיו. צריך: רשימת מה שה-V0 דורש (בשלב הזה) – יש לגל כבר MTF-01; חסרים Pi וחוט UART אם אין.</div>
+      <div class="crit"><b>גמור כש:</b> גל מודיע "מוכן" ושולח את הדגמים: בקר טיסה, Pi, MTF-01.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">3</div>
+    <div>
+      <h3>סקריפט V0 ופרמטרים <span class="pill now">עכשיו</span></h3>
+      <span class="who o">אורי</span>
+      <ul>
+        <li>סקריפט קצר: המראה ל-0.5 מ' ← מטר ימינה ← מטר שמאלה ← נחיתה.</li>
+        <li>הגבלת מהירות בתוך הקוד (בערך 0.3 מ'/ש') וגדר וירטואלית, כדי שבאג לא יזרוק את הרחפן לקיר.</li>
+        <li>בתחילת כל ריצה הסקריפט מדפיס איזו גרסה רצה, ושומר לוג.</li>
+        <li>נבדק קודם על ArduPilot בסימולציה (SITL), כי זה הבקר של גל.</li>
+        <li>רשימת הפרמטרים של ArduPilot לגל (flow, מד מרחק, גדר, failsafe).</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> הסקריפט – אין תלות, מתחילים עכשיו. הפרמטרים – צריך מגל את דגם בקר הטיסה (שלב 2).</div>
+      <div class="crit"><b>גמור כש:</b> הסקריפט עובר בסימולציה של ArduPilot, והפרמטרים אצל גל.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">4</div>
+    <div>
+      <h3>V0 על מתקן קיבוע <span class="pill next">אחרי 2+3 · אולי יום ראשון 6.12</span></h3>
+      <span class="who g">גל</span> בבית, <span class="who y">ירון</span> + <span class="who o">אורי</span> בזום
+      <ul>
+        <li>הרחפן מקובע – רק המנועים מסתובבים.</li>
+        <li>בודקים שהקוד שלנו מדבר עם הבקר: פקודות מגיעות, המנועים מגיבים בכיוון הנכון.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> שלב 2 (רחפן מוכן ו-Pi מחובר) + שלב 3 (סקריפט בדוק ופרמטרים אצל גל) + מועד לזום שאורי קובע + מתקן קיבוע אצל גל.</div>
+      <div class="crit"><b>גמור כש:</b> כל פקודה מהסקריפט רואים בתגובת המנועים, בלי הפתעות.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">5</div>
+    <div>
+      <h3>V0 בטיסה <span class="pill next">אחרי 4</span></h3>
+      <span class="who g">גל</span> מחזיק את השלט, השאר בזום
+      <ul>
+        <li>גל ממריא ידנית ב-LOITER, ומעביר ל-GUIDED – רק אז הקוד שלנו שולט.</li>
+        <li>המראה, מטר ימינה, מטר שמאלה, נחיתה.</li>
+        <li>משהו נראה לא טוב? גל מחזיר את המתג ל-LOITER ומקבל שליטה מיד.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> שלב 4 עבר בלי הפתעות + אישור של אורי לעבור לטיסה.</div>
+      <div class="crit"><b>גמור כש:</b> 3 טיסות מוצלחות, ולוג (.bin) מכל אחת.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">6</div>
+    <div>
+      <h3>כיול הסימולציות לפי המציאות <span class="pill next">אחרי 5</span></h3>
+      <span class="who o">אורי</span> · <span class="who y">ירון</span>
+      <ul>
+        <li>מהלוג האמיתי: כמה הרחפן נסחף, כמה מהר הוא מגיב ובולם.</li>
+        <li>מעדכנים לפיו את הרעש ב-2D של ירון וב-Gazebo – במקום מספרים שניחשנו.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> שלב 5: לוגים (.bin) מהטיסות של גל.</div>
+      <div class="crit"><b>גמור כש:</b> הסימולציה חוזה את התנועה של הרחפן האמיתי בטעות של כמה ס"מ.</div>
+    </div>
+  </div>
+
+  <div class="card phase">
+    <div class="num">7</div>
+    <div>
+      <h3>V1: המוח של ירון על רחפן עם ליידר <span class="pill next">אחרי 1+6</span></h3>
+      <span class="who g">גל</span> מביא רחפן עם ליידר 360°
+      <ul>
+        <li>קודם בחדר אחד סגור (למשל ממ"ד), אחר כך שני חדרים, ורק בסוף כל הבית.</li>
+        <li>נחיתה מתוכננת: חזרה לנקודת ההמראה, או נקודה קבועה בסלון לפי מרחק משני קירות.</li>
+      </ul>
+      <div class="crit"><b>לפני שמתחילים:</b> שלב 1 (המוח שורד ב-Gazebo) + שלב 6 (סימולציות מכוילות) + רחפן עם ליידר 360° אצל גל + אישור של אורי.</div>
+      <div class="crit"><b>גמור כש:</b> הרחפן עובר חדר ודלת לבד, בלי לגעת בקיר.</div>
+    </div>
+  </div>
+
+  <h2>מי עושה מה</h2>
+  <div class="roles">
+    <div class="card"><h3 class="y">ירון – המוח</h3>
+      <ul><li>כותב את האסטרטגיה, והיחיד שמשנה אותה</li><li>בודק ב-2D ובפיזיקה (Gazebo)</li><li>מחליט על התיקונים לפי הלוגים</li></ul></div>
+    <div class="card"><h3 class="g">גל – המעבדה</h3>
+      <ul><li>מרכיב, מכייל ומגדיר את ArduPilot</li><li>טייס בטיחות: מחזיק שלט ומתג</li><li>שולח לוגים אחרי כל טיסה</li></ul></div>
+    <div class="card"><h3 class="o">אורי – תיאום ותשתית</h3>
+      <ul><li>קובע זום ומועדים עם גל</li><li>מאשר מעבר בין שלבים</li><li>סימולציות והחיבור בין הקוד לרחפן</li><li>סקריפט V0, פרמטרים ל-ArduPilot, ניתוח לוגים וכיול</li></ul></div>
+  </div>
+
+  <h2>החלטות פתוחות</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>שאלה</th><th>מי מחליט</th><th>למה זה חשוב</th></tr>
+      <tr><td>דגמי בקר הטיסה, ה-Pi והליידר</td><td class="g">גל</td><td>הסקריפט והפרמטרים תלויים בהם</td></tr>
+    </table>
+  </div>
+
+  <h2>סיכונים</h2>
+  <div class="card">
+    <ul>
+      <li><b>באג שזורק את הרחפן לקיר</b> – מתקן קיבוע קודם, הגבלת מהירות בקוד, וגל עם מתג חזרה לשליטה ידנית.</li>
+      <li><b>הסימולציה לא דומה למציאות</b> – שם השלב השישי: מכיילים לפי לוגים אמיתיים.</li>
+      <li><b>דיבאג מרחוק לוקח לגל שעות</b> – סקריפט קצר ובדוק מראש, וזום קצר ומתוכנן.</li>
+      <li><b>הסימולציה היא PX4 והרחפן ArduPilot</b> – את סקריפט V0 בודקים על ArduPilot SITL לפני גל.</li>
+    </ul>
+  </div>
+
+</main>
+</body>
+</html>

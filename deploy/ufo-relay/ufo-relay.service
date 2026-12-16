@@ -1,0 +1,16 @@
+[Unit]
+Description=UFO flight console relay (view only; the drone PC pushes state, frames and flight files)
+After=network.target
+
+[Service]
+User=uforelay
+Environment=PORT=3600
+Environment=DATA_DIR=/var/lib/ufo-relay
+Environment=MAX_TOTAL_MB=800
+EnvironmentFile=/etc/ufo-relay.env
+ExecStart=/usr/local/bin/node /opt/ufo-relay/server.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

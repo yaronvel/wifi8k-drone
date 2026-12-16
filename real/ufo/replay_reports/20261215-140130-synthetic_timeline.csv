@@ -1,0 +1,12 @@
+frame_id,capture_t,pose_mode,local_reference_id,local_tracking_state,local_consecutive_failures,inlier_count,local_candidate_frame_id,local_validation_streak,local_rejection_reason,local_replacement_block_reason,local_reset_cooldown_remaining_ms,absolute_watchdog_remaining_ms,note
+231,6.5,LOCAL,231,LOCAL_TRACKING,0,15,-1,0,,,1500,500,synthetic_from_observed_log_not_pixel_replay
+239,6.79,LOCAL,231,LOCAL_TRACKING,0,15,-1,0,,,1210,210,synthetic_from_observed_log_not_pixel_replay
+240,6.83,RELATIVE,231,LOCAL_DEGRADED,1,35,-1,0,local_track_fail,,1170,170,synthetic_from_observed_log_not_pixel_replay
+241,6.88,UNKNOWN,231,LOCAL_DEGRADED,2,0,-1,0,local_track_fail,,1120,120,synthetic_from_observed_log_not_pixel_replay
+242,6.92,RELATIVE,-1,LOCAL_REACQUIRING,0,25,242,0,local_lost,,1080,80,synthetic_from_observed_log_not_pixel_replay
+243,6.96,UNKNOWN,-1,LOCAL_REACQUIRING,0,0,243,0,,,1040,40,synthetic_from_observed_log_not_pixel_replay
+244,6.98,RELATIVE,-1,LOCAL_REACQUIRING,0,27,244,0,,,1020,20,synthetic_from_observed_log_not_pixel_replay
+245,7.02,RELATIVE,-1,LOCAL_VALIDATING,0,33,245,0,minimum_reset_interval,minimum_reset_interval,980,0,synthetic_from_observed_log_not_pixel_replay
+246,7.07,RELATIVE,-1,LOCAL_VALIDATING,0,33,246,0,minimum_reset_interval,minimum_reset_interval,930,0,synthetic_from_observed_log_not_pixel_replay
+247,7.09,RELATIVE,-1,LOCAL_VALIDATING,0,29,247,0,minimum_reset_interval,minimum_reset_interval,910,0,synthetic_from_observed_log_not_pixel_replay
+248,7.13,RELATIVE,-1,LOCAL_VALIDATING,0,24,248,0,minimum_reset_interval,minimum_reset_interval,870,0,synthetic_from_observed_log_not_pixel_replay

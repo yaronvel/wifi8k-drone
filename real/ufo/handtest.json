@@ -1,0 +1,46 @@
+{
+ "camera": "down",
+ "when": "2026-11-29 19:12",
+ "results": {
+  "forward": {
+   "tx": 0.0,
+   "ty": 0.0,
+   "s": 1.0,
+   "ang": 0.0,
+   "n": 0.0,
+   "ok": false
+  },
+  "right": {
+   "tx": 0.0,
+   "ty": 0.0,
+   "s": 1.0,
+   "ang": 0.0,
+   "n": 0.0,
+   "ok": false
+  },
+  "up": {
+   "tx": 0.0,
+   "ty": 0.0,
+   "s": 1.0,
+   "ang": 0.0,
+   "n": 0.0,
+   "ok": false
+  },
+  "turn": {
+   "tx": 0.0,
+   "ty": 0.0,
+   "s": 1.0,
+   "ang": 0.0,
+   "n": 0.0,
+   "ok": false
+  }
+ },
+ "checks": {
+  "forward": false,
+  "right": false,
+  "up": false,
+  "turn": false
+ },
+ "all_pass": false,
+ "yaw_sign": 0
+}

@@ -1,0 +1,26 @@
+# ArduPilot SITL (simulator only): the same V0 setup as params_v0.parm, but with SITL's simulated
+# optical flow + range finder instead of the MTF-01, and the simulated GPS switched off.
+SIM_FLOW_ENABLE,1
+FLOW_TYPE,10
+# analog range finder, as ArduPilot's own autotests do for flow-only flight (type 100 reads 0 on the ground)
+RNGFND1_TYPE,1
+RNGFND1_MIN,0
+RNGFND1_MAX,40
+RNGFND1_SCALING,12.12
+RNGFND1_PIN,0
+SIM_GPS_DISABLE,1
+SIM_GPS1_ENABLE,0
+GPS1_TYPE,0
+AHRS_EKF_TYPE,3
+EK3_ENABLE,1
+EK3_SRC1_POSXY,0
+EK3_SRC1_VELXY,5
+EK3_SRC1_POSZ,1
+EK3_SRC1_VELZ,0
+EK3_SRC1_YAW,1
+GUID_TIMEOUT,3
+FS_EKF_ACTION,1
+FS_THR_ENABLE,0
+FS_GCS_ENABLE,0
+ARMING_CHECK,0
+LAND_SPEED,30

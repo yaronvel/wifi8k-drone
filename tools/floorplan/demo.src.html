@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>מתוכנית דירה למפת קירות</title>
+<style>
+  :root { --bg:#fbfaf7; --ink:#1f1e1c; --quiet:#6b675f; --line:#dcd8cf; --accent:#2f6fd6; --tint:#eef3fc; --wall:#1f1e1c; --ray:#2f9fd6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1b1a18; --ink:#ecebe7; --quiet:#a9a59c; --line:#3a3833; --accent:#7aa7f0; --tint:#22293a; --wall:#ecebe7; --ray:#5cc3f0; } }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 system-ui, "Segoe UI", Arial, sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:24px; margin:8px 0 4px; } h2 { font-size:19px; margin:28px 0 8px; }
+  .quiet { color:var(--quiet); font-size:14px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width:700px) { .row { grid-template-columns:1fr; } }
+  figure { margin:0; } img, canvas { width:100%; height:auto; border:1px solid var(--line); border-radius:8px; background:#fff; display:block; }
+  canvas { background:var(--bg); cursor:crosshair; touch-action:none; }
+  figcaption { color:var(--quiet); font-size:13px; text-align:center; margin-top:4px; }
+  .ctl { display:flex; flex-wrap:wrap; gap:16px; align-items:center; margin:8px 0; font-size:14px; }
+  .box { background:var(--tint); border-right:4px solid var(--accent); padding:10px 14px; border-radius:6px; margin:16px 0; }
+  code { background:var(--tint); padding:1px 5px; border-radius:4px; direction:ltr; unicode-bidi:embed; }
+  pre { direction:ltr; text-align:left; background:var(--tint); padding:10px; border-radius:6px; overflow-x:auto; font-size:13px; }
+</style>
+</head>
+<body><main>
+<h1>מתוכנית דירה למפת קירות לסימולציה</h1>
+<p class="quiet">דוגמה על תוכנית ציבורית (Wikimedia Commons, נחלת הכלל). אותו דבר אפשר לעשות על תוכנית מהטאבו / מההיתר.</p>
+
+<h2>1. התוכנית → הקירות שהתוכנה מצאה</h2>
+<div class="row">
+  <figure><img src="data:image/jpeg;base64,__PLAN__" alt="התוכנית המקורית"><figcaption>התוכנית המקורית</figcaption></figure>
+  <figure><img src="data:image/png;base64,__OVERLAY__" alt="הקירות שנמצאו באדום"><figcaption>באדום: מה שהתוכנה זיהתה כקיר (חלונות = קיר, דלתות = פתח)</figcaption></figure>
+</div>
+<p>התוכנה מורידה את הרהיטים, הטקסט, קשתות הדלתות והמידות, משאירה רק קירות עבים, ממלאת חלונות (ללידאר הם קיר). את הדלתות סימנתי ביד – דקה עבודה לבית.</p>
+
+<h2>2. הבית בסימולציה, עם לידאר של 72 קרניים</h2>
+<div class="ctl">
+  <label><input type="checkbox" id="noise" checked> רעש וחורים כמו בלידאר אמיתי</label>
+  <label>טווח מקסימלי <select id="range"><option value="8">8 מ'</option><option value="12" selected>12 מ'</option></select></label>
+  <span class="quiet" id="info"></span>
+</div>
+<canvas id="c" width="1100" height="760"></canvas>
+<p class="quiet">לחצו / גררו בכל מקום בבית כדי להזיז את הרחפן. קו אפור = רשת של מטר.</p>
+
+<h2>3. מה ירון מקבל</h2>
+<div class="box">קובץ JSON עם הקירות במטרים – <strong>216 קטעי קיר</strong>, בית של <strong>22.7 × 15.4 מ'</strong>. בדיוק מה שהסימולציה צריכה: לכל קרן בודקים איפה היא פוגעת בקטע הקרוב.</div>
+<pre>{"cm_per_px": 2.7, "size_m": [22.73, 15.36],
+ "segments": [[x1, y1, x2, y2], ...]   // meters
+}</pre>
+<p><strong>קנה מידה:</strong> כאן הערכתי לפי רוחב דלת (≈0.8 מ'). בתוכנית מהטאבו יש מידות כתובות, אז זה מדויק.</p>
+<p><strong>כדי לעשות את זה לדירה שלכם:</strong> לשלוח צילום/סריקה של התוכנית, ותוך כמה דקות יש קובץ קירות לסימולציה.</p>
+</main>
+<script>
+const W = __WALLS__;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const PAD = 20, S = Math.min((cv.width - 2 * PAD) / W.size_m[0], (cv.height - 2 * PAD) / W.size_m[1]);
+const X = x => PAD + x * S, Y = y => PAD + y * S;
+let drone = {x: 10.5, y: 6.5};
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function rnd() { return (Math.random() + Math.random() + Math.random() - 1.5) / 1.5; }
+function cast(ox, oy, a, maxR) {
+  const dx = Math.cos(a), dy = Math.sin(a); let best = maxR;
+  for (const [x1, y1, x2, y2] of W.segments) {
+    const ex = x2 - x1, ey = y2 - y1, den = dx * ey - dy * ex;
+    if (Math.abs(den) < 1e-9) continue;
+    const t = ((x1 - ox) * ey - (y1 - oy) * ex) / den, u = ((x1 - ox) * dy - (y1 - oy) * dx) / den;
+    if (t > 0 && u >= 0 && u <= 1 && t < best) best = t;
+  }
+  return best;
+}
+function inside(x, y) { // a point is free if a ray to the right crosses the wall polygons an even number of times
+  let n = 0; for (const [x1, y1, x2, y2] of W.segments) { if ((y1 > y) !== (y2 > y) && x < x1 + (y - y1) * (x2 - x1) / (y2 - y1)) n++; } return n % 2 === 0;
+}
+function draw() {
+  const noisy = document.getElementById('noise').checked, maxR = +document.getElementById('range').value;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = css('--line'); ctx.lineWidth = 1;
+  for (let m = 0; m <= W.size_m[0]; m++) { ctx.beginPath(); ctx.moveTo(X(m), Y(0)); ctx.lineTo(X(m), Y(W.size_m[1])); ctx.stroke(); }
+  for (let m = 0; m <= W.size_m[1]; m++) { ctx.beginPath(); ctx.moveTo(X(0), Y(m)); ctx.lineTo(X(W.size_m[0]), Y(m)); ctx.stroke(); }
+  ctx.fillStyle = css('--wall');
+  for (const p of W.polygons) { ctx.beginPath(); p.forEach(([x, y], i) => i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))); ctx.closePath(); ctx.fill('evenodd'); }
+  let near = 1e9, miss = 0;
+  for (let i = 0; i < 72; i++) {
+    const a = i * 2 * Math.PI / 72;
+    let r = cast(drone.x, drone.y, a, maxR), lost = false;
+    if (noisy) { if (Math.random() < 0.06) lost = true; else r = Math.max(0.05, r + 0.025 * rnd()); }
+    if (lost) { miss++; continue; }
+    near = Math.min(near, r);
+    const hx = drone.x + r * Math.cos(a), hy = drone.y + r * Math.sin(a);
+    ctx.strokeStyle = css('--ray'); ctx.globalAlpha = 0.55; ctx.beginPath(); ctx.moveTo(X(drone.x), Y(drone.y)); ctx.lineTo(X(hx), Y(hy)); ctx.stroke();
+    ctx.globalAlpha = 1; ctx.fillStyle = css('--ray'); ctx.fillRect(X(hx) - 2, Y(hy) - 2, 4, 4);
+  }
+  ctx.fillStyle = '#f0a020'; ctx.beginPath(); ctx.arc(X(drone.x), Y(drone.y), 7, 0, 7); ctx.fill();
+  document.getElementById('info').textContent = `רחפן ב-(${drone.x.toFixed(1)}, ${drone.y.toFixed(1)}) מ' · הקיר הקרוב ${near.toFixed(2)} מ'` + (noisy ? ` · ${miss} קרניים חזרו ריקות` : '');
+}
+function move(e) {
+  const r = cv.getBoundingClientRect(), k = cv.width / r.width;
+  const x = ((e.clientX - r.left) * k - PAD) / S, y = ((e.clientY - r.top) * k - PAD) / S;
+  if (x > 0 && y > 0 && x < W.size_m[0] && y < W.size_m[1] && inside(x, y)) { drone = {x, y}; draw(); }
+}
+let down = false;
+cv.addEventListener('pointerdown', e => { down = true; move(e); });
+cv.addEventListener('pointermove', e => { if (down) move(e); });
+addEventListener('pointerup', () => down = false);
+document.getElementById('noise').onchange = draw; document.getElementById('range').onchange = draw;
+setInterval(() => { if (document.getElementById('noise').checked) draw(); }, 200);
+draw();
+</script>
+</body>
+</html>

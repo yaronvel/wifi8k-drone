@@ -1,0 +1,10 @@
+# UFO flight console, view only. Only the PC on the drone's WiFi flies (localhost:8765); it pushes here.
+ufo.16-76-185-174.sslip.io {
+	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 90MB
+	}
+	reverse_proxy 127.0.0.1:3600 {
+		flush_interval -1
+	}
+}
