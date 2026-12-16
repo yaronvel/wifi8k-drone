@@ -31,7 +31,8 @@ import drone_config as dcfg
 SSID = dcfg.DRONE_SSID
 HOME_SSID = dcfg.HOME_SSID or "Ori"
 RUNS = os.path.join(HERE, "flights", "console_runs.json")
-FF = r"C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
+_FF_WIN = r"C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
+FF = shutil.which("ffmpeg") or ( _FF_WIN if os.name == "nt" and os.path.isfile(_FF_WIN) else "ffmpeg")
 # Takeoff calibration is opt-in until P0/P1 runner guards are flight-proven.
 OURS = {
     "wall": "wall hover (main) | אלגוריתם מהעץ הנוכחי",
@@ -46,12 +47,24 @@ REF_FILES = {"ref": "reference_wall.png", "refy": "reference_yaron.png", "refa":
 REF_TAKEOFF = {"refa": "arm", "refya": "arm"}
 
 drone = video = None
+# Absolute stick takeoff throttle (0..254, center 128). Used by drone.takeoff() and
+# mapped to wall_hover climb as (takeoff_thr - 128).
+TAKEOFF_THR_DEFAULT = int(getattr(dcfg, "TAKEOFF_THR", 200))
 S = dict(
     running=False, pre=False, arming=False, connecting="", current=None, tele={}, log=[],
     ssid="", commits=[], fetch_note="", note="", internet=False,
     head="", head_full="", wall_hover_upstream=WALL_HOVER_UPSTREAM[:12],
+    takeoff_thr=TAKEOFF_THR_DEFAULT,
 )
 video_t, ssid_t = [0.0], [0.0]
+
+
+def clamp_takeoff_thr(v):
+    try:
+        thr = int(round(float(v)))
+    except (TypeError, ValueError):
+        thr = TAKEOFF_THR_DEFAULT
+    return max(129, min(254, thr))
 
 
 class WebKeys:
@@ -101,6 +114,24 @@ def log(msg):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+def apply_takeoff_thr(thr, *, note_change=True):
+    """Set absolute takeoff thr for ufo_fly + wall-hover climb (thr - 128)."""
+    thr = clamp_takeoff_thr(thr)
+    prev = int(S.get("takeoff_thr") or TAKEOFF_THR_DEFAULT)
+    S["takeoff_thr"] = thr
+    climb = float(thr - 128)
+    try:
+        ufo_fly.TAKEOFF_THR = thr
+    except Exception:
+        pass
+    mod = sys.modules.get("wall_hover")
+    if mod is not None and hasattr(mod, "CLIMB_THR"):
+        mod.CLIMB_THR = climb
+    if note_change and thr != prev:
+        log(f"takeoff_thr={thr} (wall climb offset {climb:+.1f})")
+    return thr
 
 
 def sh(cmd, cwd=None, timeout=60):
@@ -266,16 +297,133 @@ def flow_doc(program):
     return flow_cache[k]
 
 
-def load_runs():
+def load_runs_journal():
+    """Raw flights/console_runs.json only (local disk)."""
     try:
         return json.load(open(RUNS, encoding="utf-8"))
     except (OSError, ValueError):
         return []
 
 
+def list_flight_frame_rels(flight_id):
+    """Relative /media paths for JPEG frames under flights/<id>/frames/ (browser-playable)."""
+    fr_dir = os.path.join(HERE, "flights", flight_id, "frames")
+    if not os.path.isdir(fr_dir):
+        return []
+    names = sorted(
+        n for n in os.listdir(fr_dir) if n.lower().endswith((".jpg", ".jpeg", ".png"))
+    )
+    return [f"flights/{flight_id}/frames/{n}" for n in names]
+
+
+def discover_disk_runs():
+    """Scan real/ufo/flights/*/ for video/log/frames on local disk — no git, no network."""
+    root = os.path.join(HERE, "flights")
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not os.path.isdir(d) or name.startswith("."):
+            continue
+        video_p = os.path.join(d, "video.mp4")
+        csv_p = os.path.join(d, "log.csv")
+        frames = list_flight_frame_rels(name)
+        if not (os.path.isfile(video_p) or os.path.isfile(csv_p) or frames):
+            continue
+        when = ""
+        if len(name) >= 15 and name[8] == "-":
+            try:
+                when = time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.strptime(name[:15], "%Y%m%d-%H%M%S")
+                )
+            except ValueError:
+                when = ""
+        if not when:
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(d)))
+        if "wallhover" in name:
+            prog = "wall"
+        elif "cal" in name:
+            prog = "cal"
+        else:
+            prog = "disk"
+        entry = dict(
+            id=name,
+            when=when,
+            program=prog,
+            commit="",
+            label=name,
+            secs="",
+            trim="",
+            result="(local disk)",
+            held="",
+            from_disk=True,
+        )
+        if os.path.isfile(video_p):
+            entry["video"] = f"flights/{name}/video.mp4"
+        if os.path.isfile(csv_p):
+            entry["csv"] = f"flights/{name}/log.csv"
+        ref_p = os.path.join(d, "reference.jpg")
+        if os.path.isfile(ref_p):
+            entry["reference"] = f"flights/{name}/reference.jpg"
+        if frames:
+            entry["frames"] = frames
+        out.append(entry)
+    return out
+
+
+def load_runs():
+    """Journal + any local flights/ folders missing from the journal. Local disk only."""
+    journal = load_runs_journal()
+    by_id = {}
+    for r in journal:
+        key = r.get("id") or r.get("video") or r.get("when")
+        if key:
+            by_id[key] = dict(r)
+    for disk in discover_disk_runs():
+        key = disk["id"]
+        if key not in by_id:
+            by_id[key] = disk
+            continue
+        j = by_id[key]
+        for k in ("video", "csv", "reference", "log", "frames"):
+            if not j.get(k) and disk.get(k):
+                j[k] = disk[k]
+        # Prefer local JPEG frames for browser replay (OpenCV mp4v is not playable in Chrome).
+        if disk.get("frames"):
+            j["frames"] = disk["frames"]
+    runs = list(by_id.values())
+    runs.sort(key=lambda r: (r.get("when") or "", r.get("id") or ""))
+    return runs
+
+
 def save_runs(runs):
+    """Persist journal entries only (drop ephemeral from_disk-only rows)."""
     os.makedirs(os.path.dirname(RUNS), exist_ok=True)
-    json.dump(runs, open(RUNS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    kept = [r for r in runs if not r.get("from_disk")]
+    json.dump(kept, open(RUNS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def resolve_media_rel(rel):
+    """Map /media/<rel> to a local file under results/ or flights/. Reject .. paths."""
+    rel = (rel or "").replace("\\", "/").lstrip("/")
+    if not rel or ".." in rel.split("/"):
+        return None
+    candidates = [os.path.join(HERE, "results", *rel.split("/"))]
+    if rel.startswith("flights/"):
+        candidates.append(os.path.join(HERE, *rel.split("/")))
+    # Packed results name → original flights/<dir>/ artifact when results copy is missing.
+    base = rel.rsplit("/", 1)[-1]
+    if base.endswith(".mp4") and not base.endswith("-refnow.mp4"):
+        candidates.append(os.path.join(HERE, "flights", base[:-4], "video.mp4"))
+    elif base.endswith(".csv") and "-udp-replies" not in base:
+        candidates.append(os.path.join(HERE, "flights", base[:-4], "log.csv"))
+    elif base.endswith("-reference.jpg"):
+        candidates.append(os.path.join(HERE, "flights", base[: -len("-reference.jpg")], "reference.jpg"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
 
 
 def land_like_code():
@@ -378,8 +526,23 @@ def pack(entry, out_dir):
         dst = os.path.join(HERE, "results", day); os.makedirs(dst, exist_ok=True)
         src = os.path.join(out_dir, "video.mp4")
         if os.path.exists(src) and os.path.getsize(src) > 20000:
-            subprocess.run([FF, "-nostdin", "-loglevel", "error", "-y", "-i", src, "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                            "-vf", "scale=640:480:flags=neighbor", os.path.join(dst, name + ".mp4")], timeout=120)
+            dst_mp4 = os.path.join(dst, name + ".mp4")
+            ok_ff = False
+            if shutil.which(FF) or (os.name == "nt" and os.path.isfile(FF)):
+                try:
+                    r = subprocess.run(
+                        [FF, "-nostdin", "-loglevel", "error", "-y", "-i", src,
+                         "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                         "-vf", "scale=640:480:flags=neighbor", dst_mp4],
+                        timeout=120,
+                    )
+                    ok_ff = r.returncode == 0 and os.path.isfile(dst_mp4)
+                except (OSError, subprocess.SubprocessError) as e:
+                    log("ffmpeg pack failed: " + repr(e)[:120])
+            if not ok_ff:
+                # Still publish the raw mp4 so the console journal / replay work without ffmpeg.
+                shutil.copy(src, dst_mp4)
+                log("packed raw video (ffmpeg unavailable or failed)")
             entry["video"] = f"{day}/{name}.mp4"
         if os.path.exists(os.path.join(out_dir, "log.csv")):
             shutil.copy(os.path.join(out_dir, "log.csv"), os.path.join(dst, name + ".csv")); entry["csv"] = f"{day}/{name}.csv"
@@ -411,21 +574,23 @@ def pack(entry, out_dir):
         fr = os.path.join(out_dir, "frames")
         if os.path.isdir(fr):
             shutil.rmtree(os.path.join(dst, name + "-frames"), ignore_errors=True); shutil.copytree(fr, os.path.join(dst, name + "-frames"))
-        runs = load_runs(); runs.append(entry); save_runs(runs)
+        # Local journal only — never git add/commit/push (works offline).
+        runs = load_runs_journal()
+        runs = [r for r in runs if r.get("id") != entry.get("id")]
+        runs.append(entry)
+        save_runs(runs)
         json.dump(runs, open(os.path.join(dst, "runs.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        sh(["git", "add", "real/ufo/results"], cwd=REPO)
-        sh(["git", "commit", "-q", "-m", f"Toy drone flight {name} ({entry['program']})"], cwd=REPO)
-        code, _ = sh(["git", "push", "-q"], cwd=REPO, timeout=60)
-        S["note"] = f"הטיסה {name} נארזה ליומן" + (" ועלתה למאגר" if code == 0 else ", ההעלאה למאגר נכשלה (אין אינטרנט?)")
+        S["note"] = f"הטיסה {name} נארזה ליומן המקומי (disk)"
     except Exception as e:
         S["note"] = "אריזת הטיסה נכשלה: " + repr(e)
     log(S["note"])
 
 
-def run_flight(program):
+def run_flight(program, takeoff_thr=None):
     """Film, run, pack. Everything the flight does (time in the air, pitch, lock, landing) is the chosen code's
     own: the options its main() gets when it is run with no arguments."""
     refresh_ours()
+    thr = apply_takeoff_thr(TAKEOFF_THR_DEFAULT if takeoff_thr is None else takeoff_thr)
     mod = src = None
     if not program:
         program = DEFAULT_PROGRAM
@@ -440,11 +605,13 @@ def run_flight(program):
     elif program == "wall":
         refresh_commits(False)
         mod, src = load_wall_main()
+        # Re-apply after load_wall_main so the freshly imported module gets climb_thr.
+        thr = apply_takeoff_thr(thr, note_change=False)
         secs, trim = code_default(src, "--fly", 10.0), int(code_default(src, "--pitch-trim", 0.0))
     else:
         raise RuntimeError(f"unknown program {program!r} (console only runs main working-tree options)")
     entry = dict(id="", when=time.strftime("%Y-%m-%d %H:%M:%S"), program=program, commit=our_sha.get(program, program),
-                 label=label_of(program), secs=secs, trim=trim,
+                 label=label_of(program), secs=secs, trim=trim, takeoff_thr=thr,
                  result="", held="")
     keys.q.clear()
     S.update(running=True, pre=True, tele={}, note="", current=dict(entry, started=time.time() + 1.0, dir=None))
@@ -464,7 +631,10 @@ def _run_code(program, entry, mod, src, secs, trim):
     # Must be before any read/write of module-level video / ufo_fly (SyntaxError otherwise).
     global video, ufo_fly
     out_dir, reason = None, ""
-    log(f"המראה: {entry['label']} | לפי הקוד: {secs:.0f} שניות, נטייה {trim:+d}")
+    log(
+        f"המראה: {entry['label']} | לפי הקוד: {secs:.0f} שניות, נטייה {trim:+d} | "
+        f"takeoff_thr={entry.get('takeoff_thr', S['takeoff_thr'])}"
+    )
     try:
         if program == "cal":
             from takeoff_calibration import run_supervised_calibration_flight
@@ -648,6 +818,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
 <div class="bar">
  <select id="prog" style="display:none"></select>
  <span id="selp" class="selp"></span>
+ <label>גז המראה<input id="takeoff_thr" type="number" min="129" max="254" step="1" title="absolute thr 129..254 (center 128). Also sets wall-hover climb = thr−128" style="width:72px"></label>
  <button id="fly" onclick="runStop()">הרצה</button>
  <button id="stop" onclick="key('stop')">כבה מנועים (רווח)</button>
  <button class="small" onclick="post('/refresh')">רענן קומיט</button>
@@ -692,7 +863,8 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  <div class="mixnote">שורה לכל גרסה. לחיצה על תוכנית בוחרת אותה להרצה ופותחת את כל ההרצות שלה. לחיצה על הרצה מנגנת אותה.</div>
  <table class="pt"><thead><tr><th>קומיט</th><th>מתי</th><th>של מי</th><th>מה</th><th>הרצות</th><th>הכי טוב</th><th>אחרונה</th></tr></thead><tbody id="progs"></tbody></table>
 </div>
-<div class="card" style="margin-top:10px"><h2>יומן טיסות</h2>
+<div class="card" style="margin-top:10px"><h2>יומן טיסות (מקומי — עובד גם בלי רחפן)</h2>
+ <div class="mixnote">לחיצה על שורה מנגנת את ה־JPEG frames מהדיסק. לא צריך חיבור לרחפן.</div>
  <table><thead><tr><th>מתי</th><th>קומיט</th><th>מה הורץ</th><th>שניות (קוד)</th><th>נטייה (קוד)</th><th>איך נגמר</th><th>החזיק</th><th>קבצים</th></tr></thead><tbody id="runs"></tbody></table>
  </div>
 </div>
@@ -727,20 +899,40 @@ function runStop(){
  if(mode==='replay'){ const v=$('rv'); if(v.paused&&!stepTimer) playPause(); else live(); return; }   // Play, or Stop = back to live
  if(VIEW) return;
  if(isRunning){ key('land'); return; }
- if($('prog').value) post('/fly',{program:$('prog').value});          // no extra confirmation (Ori): the selected program is shown next to the button
+ if($('prog').value){
+  const thr=parseInt(($('takeoff_thr')&&$('takeoff_thr').value)||'',10);
+  post('/fly',{program:$('prog').value, takeoff_thr:Number.isFinite(thr)?thr:undefined});
+ }
+}
+function syncTakeoffThr(s){
+ const el=$('takeoff_thr'); if(!el||VIEW) return;
+ if(document.activeElement===el) return;
+ if(s.takeoff_thr!=null) el.value=String(s.takeoff_thr);
 }
 document.addEventListener('keydown',e=>{ if(!VIEW&&e.code==='Space'&&!['INPUT','SELECT'].includes(e.target.tagName)){e.preventDefault();key('stop');} });
+document.addEventListener('change',e=>{
+ if(VIEW||!e.target||e.target.id!=='takeoff_thr') return;
+ const thr=parseInt(e.target.value,10);
+ if(Number.isFinite(thr)) post('/config',{takeoff_thr:thr});
+});
 let RUNS=[], mode='live', rec=null, recRows=[], recHead=[];
 let recLog=[], lastRef='', lastLogN=-1;
-function live(){ stopSteps(); mode='live'; rec=null; $('rref').style.display='none'; $('rvo').style.display='none'; lastLogN=-1; const v=$('rv'); v.pause(); v.style.display='none'; $('rctl').style.display='none'; $('cam').style.display='block'; }
+function live(){ stopSteps(); stopFramePlayer(); useFrames=false; mode='live'; rec=null; $('rref').style.display='none'; $('rvo').style.display='none'; lastLogN=-1; const v=$('rv'); v.pause(); v.style.display='none'; $('rctl').style.display='none'; $('cam').style.display='block'; $('cam').src=API+'/stream?'+Date.now(); }
 // replay controls: the video is 20 frames a second, one frame = 0.05 s
 const FRAME=0.05;
-function seek(sec){ const v=$('rv'); v.currentTime=Math.max(0,Math.min((v.duration||0),v.currentTime+sec)); }
-function step(n){ const v=$('rv'); stopSteps(); v.pause(); seek(n*FRAME); rctlShow(); }
+function seek(sec){
+ if(useFrames){ stopFramePlayer(); showFrame(frameIdx+Math.round(sec*FRAME_FPS)); rctlShow(); return; }
+ const v=$('rv'); v.currentTime=Math.max(0,Math.min((v.duration||0),v.currentTime+sec));
+}
+function step(n){
+ if(useFrames){ stopFramePlayer(); showFrame(frameIdx+n); rctlShow(); return; }
+ const v=$('rv'); stopSteps(); v.pause(); seek(n*FRAME); rctlShow();
+}
 // frame-by-frame playing: the browser cannot play slower than about x0.06, so here a timer steps one frame at a time
 let stepTimer=null, stepFps=0;
 function stopSteps(){ if(stepTimer){ clearInterval(stepTimer); stepTimer=null; } }
 function setSpeed(val){
+ if(useFrames){ /* JPEG player is fixed ~20fps */ rctlShow(); return; }
  const v=$('rv'); const wasPlaying=!v.paused||!!stepTimer; stopSteps();
  if(val[0]==='f'){ stepFps=+val.slice(1); v.pause(); if(wasPlaying) startSteps(); }
  else { stepFps=0; v.playbackRate=+val; if(wasPlaying) v.play(); }
@@ -748,33 +940,81 @@ function setSpeed(val){
 }
 function startSteps(){ const v=$('rv'); stopSteps(); if(v.ended||v.currentTime>=v.duration-FRAME) v.currentTime=0;
  stepTimer=setInterval(()=>{ if(v.currentTime>=v.duration-FRAME){ stopSteps(); rctlShow(); return; } v.currentTime=Math.min(v.duration,v.currentTime+FRAME); },1000/stepFps); rctlShow(); }
-function playPause(){ const v=$('rv');
+function playPause(){
+ if(useFrames){ if(framePlaying) stopFramePlayer(); else startFramePlay(); rctlShow(); return; }
+ const v=$('rv');
  if(stepFps){ if(stepTimer) stopSteps(); else startSteps(); rctlShow(); return; }
- if(v.paused){ if(v.ended) v.currentTime=0; v.play(); } else v.pause(); }
-function rctlShow(){ const v=$('rv'); const playing=!v.paused||!!stepTimer; $('rpp').textContent=playing?'⏸ Pause':'▶ Play'; $('rpp').classList.toggle('on',playing);
+ if(v.paused){ if(v.ended) v.currentTime=0; v.play(); } else v.pause();
+}
+function rctlShow(){
+ if(useFrames){
+  const playing=framePlaying; $('rpp').textContent=playing?'⏸ Pause':'▶ Play'; $('rpp').classList.toggle('on',playing);
+  const t=frameIdx/FRAME_FPS; $('rtime').textContent=t.toFixed(2)+' / '+(frameList.length/FRAME_FPS).toFixed(2)+' s  ['+(frameIdx+1)+'/'+frameList.length+']';
+  return;
+ }
+ const v=$('rv'); const playing=!v.paused||!!stepTimer; $('rpp').textContent=playing?'⏸ Pause':'▶ Play'; $('rpp').classList.toggle('on',playing);
  $('rtime').textContent=v.currentTime.toFixed(2)+' / '+(isFinite(v.duration)?v.duration.toFixed(2):'?')+' s';
- if(isFinite(v.duration)&&v.duration>0) $('rpos').value=Math.round(v.currentTime/v.duration*1000); }
+ if(isFinite(v.duration)&&v.duration>0) $('rpos').value=Math.round(v.currentTime/v.duration*1000);
+}
 ['timeupdate','play','pause','seeked','loadedmetadata'].forEach(e=>$('rv').addEventListener(e,rctlShow));
 document.addEventListener('keydown',e=>{ if(mode!=='replay'||['INPUT','SELECT'].includes(e.target.tagName)) return;
  if(e.code==='ArrowLeft'){ e.preventDefault(); e.shiftKey?seek(-1):step(-1); }
  else if(e.code==='ArrowRight'){ e.preventDefault(); e.shiftKey?seek(1):step(1); }
  else if(e.code==='KeyP'){ e.preventDefault(); playPause(); } });
+let frameList=[], frameIdx=0, framePlaying=false, useFrames=false;
+const FRAME_FPS=20;
+function stopFramePlayer(){ framePlaying=false; if(stepTimer){ clearInterval(stepTimer); stepTimer=null; } }
+function showFrame(i){
+ if(!frameList.length) return;
+ frameIdx=Math.max(0,Math.min(frameList.length-1,i|0));
+ $('cam').src=frameList[frameIdx];
+ const t=frameIdx/FRAME_FPS;
+ $('rtime').textContent=t.toFixed(2)+' / '+(frameList.length/FRAME_FPS).toFixed(2)+' s  ['+(frameIdx+1)+'/'+frameList.length+']';
+ $('rpos').max=Math.max(1,frameList.length-1); $('rpos').value=frameIdx;
+ showRec();
+}
+function startFramePlay(){
+ stopFramePlayer(); framePlaying=true; useFrames=true;
+ stepTimer=setInterval(()=>{
+  if(frameIdx>=frameList.length-1){ stopFramePlayer(); rctlShow(); return; }
+  showFrame(frameIdx+1);
+ }, 1000/FRAME_FPS);
+ rctlShow();
+}
 async function openRun(i){
- const x=RUNS[i]; if(!x||!x.video){ alert('לריצה הזו אין סרטון'); return; }
+ const x=RUNS[i];
+ const hasFrames=x&&x.frames&&x.frames.length;
+ if(!x||(!x.video&&!hasFrames)){ alert('לריצה הזו אין סרטון / תמונות'); return; }
  if(isRunning) return;                                   // never while something flies
- mode='replay'; rec=x; const v=$('rv'); $('cam').style.display='none'; v.style.display='block'; $('rctl').style.display='flex'; $('rvo').style.display='block';
- v.src=API+'/media/'+x.video;                      // the flight's own video (nothing computed again)
+ stopFramePlayer(); useFrames=false; frameList=[];
+ mode='replay'; rec=x; const v=$('rv');
+ $('rctl').style.display='flex'; $('rvo').style.display='block';
  recLog=[]; if(x.log){ try{ recLog=await (await fetch(API+'/media/'+x.log)).json(); }catch(e){} }
- $('rref').style.display=x.refs&&x.refs.length?'block':'none'; v.currentTime=0;
+ $('rref').style.display=x.refs&&x.refs.length?'block':'none';
  recRows=[]; recHead=[];
  if(x.csv){ const t=await (await fetch(API+'/media/'+x.csv)).text(); const L=t.trim().split(/\\r?\\n/); recHead=L[0].split(','); recRows=L.slice(1).map(l=>l.split(',')); }
+ // OpenCV writes FMP4/mp4v — browsers cannot play it. Prefer local JPEG frames/.
+ if(hasFrames){
+  useFrames=true;
+  frameList=x.frames.map(f=>API+'/media/'+f);
+  v.pause(); v.removeAttribute('src'); v.load(); v.style.display='none';
+  $('cam').style.display='block';
+  $('rpos').oninput=function(){ stopFramePlayer(); showFrame(+this.value); };
+  showFrame(0);
+ }else{
+  $('cam').style.display='none'; v.style.display='block';
+  v.src=API+'/media/'+x.video;
+  v.onerror=()=>{ alert('הווידאו לא נתמך בדפדפן (mp4v). אין תיקיית frames לריצה הזו.'); };
+  v.currentTime=0;
+  $('rpos').oninput=function(){ const vv=$('rv'); if(isFinite(vv.duration)) vv.currentTime=this.value/1000*vv.duration; };
+ }
  showRec(); window.scrollTo({top:0,behavior:'smooth'});
 }
-function recRow(){ if(!recRows.length) return null; const i=Math.min(recRows.length-1,Math.floor($('rv').currentTime*20)); const o={}; recHead.forEach((h,k)=>o[h]=recRows[i][k]); return o; }
+function recRow(){ if(!recRows.length) return null; const t=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime; const i=Math.min(recRows.length-1,Math.floor(t*20)); const o={}; recHead.forEach((h,k)=>o[h]=recRows[i][k]); return o; }
 function drawArrows(t){
  // only the program's own numbers for this frame: x / y = shift of the picture vs its reference (pixels of its
  // 320x240 frame), s = size vs the reference. Red arrow = the shift (x3), ring = the size change.
- const v=$('rv'), c=$('rvo'); const W=v.clientWidth, H=v.clientHeight; if(!W||!H) return;
+ const v=useFrames?$('cam'):$('rv'), c=$('rvo'); const W=v.clientWidth, H=v.clientHeight; if(!W||!H) return;
  if(c.width!==W||c.height!==H){ c.width=W; c.height=H; }
  const g=c.getContext('2d'); g.clearRect(0,0,W,H);
  if(!t||t.x===undefined||t.x==='') return;
@@ -792,18 +1032,22 @@ function drawArrows(t){
 function showRec(){
  const x=rec; if(!x) return;
  { const t=recRow()||{}; drawMix(t.roll, t.pitch, t.thr, t.yaw); drawArrows(t); }
- { const ft=parseFloat((recRow()||{}).t||$('rv').currentTime);       // the program's own time of this frame
+ { const playT=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime;
+   const ft=parseFloat((recRow()||{}).t||playT);       // the program's own time of this frame
    const R=x.refs||[]; let ri=0; R.forEach((r,k)=>{ if(r[0]<=ft+0.001) ri=k; }); const r=R[ri];
    if(r&&r[1]!==lastRef){ lastRef=r[1]; $('refimg').src=API+'/media/'+r[1];
      $('rreft').textContent='ייחוס מספר '+(ri+1)+' מתוך '+R.length+' (נלקחה ב-'+r[0].toFixed(2)+' שניות)'; }
    const L=recLog.filter(l=>l[0]<=ft); if(L.length!==lastLogN){ lastLogN=L.length;
      $('log').textContent=L.map(l=>'+'+l[0].toFixed(1)+'s  '+l[1]).join('\\n'); $('log').scrollTop=1e9; } }
  $('cur').innerHTML=kv({'קומיט':x.commit||x.program,'מה רץ':x.label,'מתי':x.when,'שניות (קוד)':x.secs,'נטייה (קוד)':x.trim,'איך נגמר':x.result,'החזיק':x.held});
- const t=recRow()||{};
- const pick={'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,'סיבוב':t.yaw,'גלגול':t.roll,'עלרוד':t.pitch,'גז':t.thr};
+ const row=recRow()||{};
+ const pick={'זמן':row.t,'שלב':row.phase,'יש תמונה':row.ok==='1'?'כן':(row.ok==='0'?'לא':''),'הצידה (px)':row.x,'גובה (px)':row.y,'גודל':row.s,'נקודות':row.n,'סיבוב':row.yaw,'גלגול':row.roll,'עלרוד':row.pitch,'גז':row.thr};
  Object.keys(pick).forEach(k=>{ if(pick[k]===undefined||pick[k]==='') delete pick[k]; });
  $('tele').innerHTML=Object.keys(pick).length?kv(pick):'<b>אין קופסה שחורה לריצה הזו</b><span></span>';
- const v=$('rv'); $('status').textContent='צפייה בריצה '+x.when+' | '+v.currentTime.toFixed(1)+' / '+(isFinite(v.duration)?v.duration.toFixed(1):'?')+' שניות'; $('status').style.color='#7fb0ff';
+ const playT=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime;
+ const dur=useFrames?(frameList.length/FRAME_FPS):(isFinite($('rv').duration)?$('rv').duration:NaN);
+ $('status').textContent='צפייה בריצה '+x.when+' | '+playT.toFixed(1)+' / '+(isFinite(dur)?dur.toFixed(1):'?')+' שניות'+(useFrames?' (JPEG frames)':'');
+ $('status').style.color='#7fb0ff';
 }
 $('rv').addEventListener('timeupdate',()=>{ if(mode==='replay') showRec(); });
 const recBtn=()=>{ if(mode!=='replay') return; const v=$('rv'); const p=v.paused&&!stepTimer; $('fly').textContent=p?'Play':'Stop'; $('fly').style.background=p?'#2f6fed':'#b7791f'; };
@@ -826,18 +1070,29 @@ let runsT=0, PROGS=[], openP=null, userPicked=false;
 async function runs(){
  if(Date.now()-runsT<3000) return; runsT=Date.now();
  const r=await (await fetch(API+'/runs')).json(); const j=JSON.stringify(r); if(j===lastRuns) return; lastRuns=j;
- RUNS=r; drawProgs();
+ RUNS=r; drawProgs(); drawRunsLog();
 }
 const held=x=>parseFloat(String(x.held||'0'))||0;
+function runFiles(x){
+ return ((x.frames&&x.frames.length)||x.video?'<span style="color:#7fb0ff">▶ וידאו</span> ':'')+(x.log?'<a href="'+API+'/media/'+x.log+'" target="_blank" onclick="event.stopPropagation()">לוג</a> ':'')+
+  (x.csv?'<a href="'+API+'/media/'+x.csv+'" target="_blank" onclick="event.stopPropagation()">CSV</a> ':'')+(x.reference?'<a href="'+API+'/media/'+x.reference+'" target="_blank" onclick="event.stopPropagation()">ייחוס</a>':'')+
+  (x.frames&&x.frames.length?' <span class="mixnote">'+x.frames.length+' frames</span>':'');
+}
 function runRow(x,i){
- return '<tr class="rr" onclick="openRun('+i+')"><td></td><td class="num">'+esc(x.when)+'</td><td>'+esc(x.result)+'</td><td class="num">'+esc(x.held)+'</td><td colspan="3">'+
-  (x.video?'<span style="color:#7fb0ff">▶ וידאו</span> ':'')+(x.log?'<a href="'+API+'/media/'+x.log+'" target="_blank" onclick="event.stopPropagation()">לוג</a> ':'')+
-  (x.csv?'<a href="'+API+'/media/'+x.csv+'" target="_blank" onclick="event.stopPropagation()">CSV</a> ':'')+(x.reference?'<a href="'+API+'/media/'+x.reference+'" target="_blank" onclick="event.stopPropagation()">ייחוס</a>':'')+'</td></tr>';
+ return '<tr class="rr" onclick="openRun('+i+')"><td></td><td class="num">'+esc(x.when)+'</td><td>'+esc(x.result)+'</td><td class="num">'+esc(x.held)+'</td><td colspan="3">'+runFiles(x)+'</td></tr>';
+}
+function drawRunsLog(){
+ if(!$('runs')) return;
+ const rows=RUNS.slice().map((x,i)=>[x,i]).reverse();
+ $('runs').innerHTML=rows.map(([x,i])=>'<tr class="run" onclick="openRun('+i+')"><td class="num">'+esc(x.when)+'</td><td class="num">'+esc(x.commit||'')+'</td><td>'+esc(x.label||x.program)+'</td><td class="num">'+esc(x.secs)+'</td><td class="num">'+esc(x.trim)+'</td><td>'+esc(x.result)+'</td><td class="num">'+esc(x.held)+'</td><td>'+runFiles(x)+'</td></tr>').join('')
+  ||'<tr><td colspan="8">אין טיסות מקומיות תחת flights/ או console_runs.json</td></tr>';
 }
 function pickProg(k){                                    // choose the program to run, and open / close its runs
  if(isRunning) return;
  const sel=$('prog'); if([...sel.options].some(o=>o.value===k)){ sel.value=k; userPicked=true; }
- openP=(openP===k)?null:k; if(mode==='replay') live(); drawProgs();
+ openP=(openP===k)?null:k;
+ // Do not exit replay here — browsing programs/logs must work offline without killing playback.
+ drawProgs();
 }
 function drawProgs(){
  const rows=PROGS.slice(), known=new Set(rows.map(p=>p.key));
@@ -919,9 +1174,9 @@ let wasDown=false, lastVideoOk=true;
 async function tick(){
  try{
   const s=await (await fetch(API+'/state')).json();
-  // the picture stream ends when the console restarts or the video drops: reopen it when it comes back
+  // Live camera only — never clobber JPEG-frame replay with /stream (works offline).
   const vok=s.video_age<2;
-  if(wasDown||(vok&&!lastVideoOk)){ $('cam').src=API+'/stream?'+Date.now(); }
+  if(mode!=='replay' && (wasDown||(vok&&!lastVideoOk))){ $('cam').src=API+'/stream?'+Date.now(); }
   wasDown=false; lastVideoOk=vok;
   if(JSON.stringify(s.programs)!==JSON.stringify(PROGS)){ PROGS=s.programs||[]; drawProgs(); }
   const opts=JSON.stringify(s.options); if(opts!==lastProgs){ lastProgs=opts; const keep=$('prog').value;
@@ -929,27 +1184,36 @@ async function tick(){
     if(keep && s.options.some(o=>o[0]===keep)) $('prog').value=keep;
     else if(s.options.length) $('prog').value=s.options[0][0];
     flowOptions(s.options); drawProgs(); }
-  $('prog').onchange=()=>{ if(mode==='replay') live(); flowLoad(); };
+  $('prog').onchange=()=>{ flowLoad(); };
 
   const ok=s.drone_age<2&&s.video_age<2, c=s.current;
   isRunning=s.running;
   if(s.running&&mode==='replay') live();                   // a run started: back to the live picture
-  if(mode==='replay'){ const v=$('rv'); const pz=v.paused&&!stepTimer; $('fly').style.display=''; $('fly').textContent=pz?'Play':'Stop'; $('fly').style.background=pz?'#2f6fed':'#b7791f'; $('fly').disabled=false; $('prog').disabled=false; runs(); setTimeout(tick,300); return; }
+  if(mode==='replay'){
+    const playing=useFrames?framePlaying:(!$('rv').paused||!!stepTimer);
+    $('fly').style.display=''; $('fly').textContent=playing?'Stop':'Play';
+    $('fly').style.background=playing?'#b7791f':'#2f6fed'; $('fly').disabled=false;
+    $('prog').disabled=false;
+    if($('takeoff_thr')) $('takeoff_thr').disabled=false;
+    runs(); setTimeout(tick,300); return;
+  }
   if(VIEW){ viewTick(s); runs(); setTimeout(tick,300); return; }
   $('fly').style.display='';
   $('fly').textContent=s.running?'עצור':'הרצה'; $('fly').style.background=s.running?'#b7791f':'#2fa84f';
   const headTxt=s.head?(' | commit '+s.head):'';
-  $('status').textContent=(s.running?(s.pre?'מצלם שנייה לפני ההמראה...':s.arming?'ARM: מפעיל מנועים...':('רץ: '+Math.floor(s.elapsed)+' שניות')):(ok?'מוכן להרצה':'אין קשר לרחפן (רשת: '+(s.ssid||'לא מחובר')+')'))+headTxt;
-  $('status').style.color=s.running?'#f0b429':(ok?'#3ccf5a':'#f25757');
+  $('status').textContent=(s.running?(s.pre?'מצלם שנייה לפני ההמראה...':s.arming?'ARM: מפעיל מנועים...':('רץ: '+Math.floor(s.elapsed)+' שניות')):(ok?'מוכן להרצה':'אין קשר לרחפן — אפשר לצפות בטיסות מקומיות למטה'))+headTxt;
+  $('status').style.color=s.running?'#f0b429':(ok?'#3ccf5a':'#f0b429');
   if(s.connecting&&!s.running){ $('status').textContent=s.connecting+headTxt; $('status').style.color='#f0b429'; }
   $('fly').disabled=!s.running&&!ok; $('prog').disabled=s.running;
+  if($('takeoff_thr')) $('takeoff_thr').disabled=!!s.running;
+  syncTakeoffThr(s);
   const onD=s.ssid===s.drone_ssid;
   $('w_drone').style.display=onD&&!s.connecting?'none':''; $('w_drone').disabled=s.running||!!s.connecting;
   $('w_drone').textContent=s.connecting?'מתחבר...':'התחבר לרחפן';
   const lamp=(on,t)=>'<span style="padding:6px 10px;border-radius:14px;font-size:13px;font-weight:600;background:'+(on?'#1f5f33':'#5a2626')+'">'+t+(on?' ✓':' ✗')+'</span>';
   $('lamps').innerHTML=lamp(ok,'רחפן')+lamp(s.internet,'אינטרנט');
-  $('net').textContent=(s.head?('main @ '+s.head+(s.wall_hover_upstream?' (algo '+s.wall_hover_upstream+')': '')+' | '):'')+(onD?(ok?'':'מחכה לתשובה ולווידאו מהרחפן...'):'המחשב לא מחובר לרשת של הרחפן');
-  $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):kv({'HEAD':s.head||'?','algo upstream':s.wall_hover_upstream||''});
+  $('net').textContent=(s.head?('main @ '+s.head+(s.wall_hover_upstream?' (algo '+s.wall_hover_upstream+')': '')+' | '):'')+(ok?'':(onD?'מחכה לתשובה ולווידאו מהרחפן...':'לא מחובר לרחפן — יומן הטיסות למטה עובד מהדיסק'));
+  $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'גז המראה':c.takeoff_thr!=null?c.takeoff_thr:s.takeoff_thr,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):kv({'HEAD':s.head||'?','algo upstream':s.wall_hover_upstream||'','גז המראה':s.takeoff_thr});
   const t=s.tele||{};
   if(s.running) drawMix(t.out_roll,t.out_pitch,t.out_thr,t.out_yaw); else drawMix();
   $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,
@@ -958,10 +1222,13 @@ async function tick(){
   const l=s.log.join('\\n'); if(l!==lastLog){lastLog=l;$('log').textContent=l;$('log').scrollTop=1e9;}
   drawCal(s.takeoff_calibration);
   runs();
- }catch(e){$('status').textContent='השרת לא עונה'; wasDown=true;}
+ }catch(e){$('status').textContent='השרת לא עונה — נסה לרענן'; wasDown=true; runs();}
  setTimeout(tick,300);
 }
-window.addEventListener('load',()=>setTimeout(()=>{$('cam').src=API+'/stream';},50));
+window.addEventListener('load',()=>{
+ runs();
+ setTimeout(()=>{ if(mode!=='replay') $('cam').src=API+'/stream?'+Date.now(); },50);
+});
 tick();
 </script></body></html>"""
 
@@ -1151,12 +1418,23 @@ class H(BaseHTTPRequestHandler):
                                             flying=False), ensure_ascii=False).encode("utf-8"))
         elif self.path.startswith("/media/"):
             rel = self.path[len("/media/"):].split("?")[0]
-            allowed = {r.get(k) for r in load_runs() for k in ("video", "flow_video", "csv", "reference", "log")} | \
-                {f for r in load_runs() for _, f in (r.get("refs") or [])}
-            path = os.path.join(HERE, "results", *rel.split("/"))
-            if rel not in allowed or not os.path.isfile(path):
+            runs = load_runs()
+            allowed = {r.get(k) for r in runs for k in ("video", "flow_video", "csv", "reference", "log")} | \
+                {f for r in runs for _, f in (r.get("refs") or [])}
+            path = resolve_media_rel(rel)
+            # Local flights/ (incl. frames/*.jpg) always allowed when the file exists on disk.
+            local_ok = bool(path and rel.startswith("flights/"))
+            if (rel not in allowed and not local_ok) or not path:
                 self.send_error(404); return
-            ctype = {"mp4": "video/mp4", "csv": "text/plain; charset=utf-8", "jpg": "image/jpeg", "json": "application/json; charset=utf-8"}.get(rel.rsplit(".", 1)[-1], "application/octet-stream")
+            ext = rel.rsplit(".", 1)[-1].lower()
+            ctype = {
+                "mp4": "video/mp4",
+                "csv": "text/plain; charset=utf-8",
+                "jpg": "image/jpeg",
+                "jpeg": "image/jpeg",
+                "png": "image/png",
+                "json": "application/json; charset=utf-8",
+            }.get(ext, "application/octet-stream")
             data = open(path, "rb").read()
             import re as _re
             m = _re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
@@ -1236,7 +1514,14 @@ class H(BaseHTTPRequestHandler):
             valid = prog in OURS
             if S["running"] or not ready or not valid:
                 self._send(409, b'{"ok":false}'); return
-            threading.Thread(target=run_flight, args=(prog,), daemon=True).start()
+            thr = d.get("takeoff_thr", S.get("takeoff_thr", TAKEOFF_THR_DEFAULT))
+            thr = apply_takeoff_thr(thr)
+            threading.Thread(target=run_flight, args=(prog, thr), daemon=True).start()
+        elif self.path == "/config":
+            if "takeoff_thr" in d:
+                thr = apply_takeoff_thr(d.get("takeoff_thr"))
+                self._send(200, json.dumps({"ok": True, "takeoff_thr": thr}).encode()); return
+            self._send(400, b'{"ok":false,"error":"unknown config"}'); return
         elif self.path == "/refresh":
             threading.Thread(target=refresh_commits, daemon=True).start()
         elif self.path == "/wifi":
@@ -1351,9 +1636,10 @@ def ensure_drone_tx_observability(d):
 
 if __name__ == "__main__":
     drone, video = ensure_drone_tx_observability(ufo_fly.Drone()), ufo_fly.Video()
+    apply_takeoff_thr(TAKEOFF_THR_DEFAULT, note_change=False)
     refresh_ours()                                        # our commit numbers are local: show them from the start
     for target in (watch, telemetry, refresh_commits):
         threading.Thread(target=target, daemon=True).start()
     start_relay()
-    print(f"flight console: http://localhost:{PORT}")
+    print(f"flight console: http://localhost:{PORT}  takeoff_thr={S['takeoff_thr']}")
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
