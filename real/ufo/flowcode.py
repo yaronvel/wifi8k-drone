@@ -1,6 +1,6 @@
 """Flowchart of a run option read from its SOURCE CODE only (nothing is run, no recording).
 
-    python flowcode.py <program>        program = a console option: ref / refa / orb / <sha of wall_hover.py>
+    python flowcode.py <program>        program = a console option: wall / ref / refa / orb / …
 
 Same form for every code: the flight function is walked statement by statement and only what touches the remote
 is kept: the remote's basic blocks (takeoff flag, land flag, motors off, sticks thr/pitch/roll/yaw and the formula
@@ -18,6 +18,7 @@ FLAG = {"TAKEOFF": "takeoff flag", "LAND": "land flag", "EMERG": "motors off", "
 
 # what each console option runs: file, flight function, how the console calls it, what comes after it
 OURS = {
+    "wall": ("wall_hover.py", "run_loop", "run_loop(...) as in its main()", "main"),
     "ref": ("ref_hover.py", "fly", "fly(..., takeoff=\"program\")", None),
     "refa": ("ref_hover.py", "fly", "fly(..., takeoff=\"arm\")", None),
     "orb": ("rise10.py", "hover_flight", "hover_flight(...)", None),
@@ -28,6 +29,7 @@ YARON = ("wall_hover.py", "run_loop", "run_loop(...) as in its main()", "main")
 def src_of(program):
     if program in OURS:
         return open(os.path.join(HERE, OURS[program][0]), encoding="utf-8").read()
+    # Legacy: historical wall_hover SHA (console no longer flies these; kept for old run logs / flow).
     r = subprocess.run(["git", "show", f"{program}:real/ufo/wall_hover.py"], cwd=REPO, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if r.returncode:

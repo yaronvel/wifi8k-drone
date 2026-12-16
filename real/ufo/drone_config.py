@@ -26,7 +26,14 @@ SPIN_MIN_THR = 173
 # Camera: "front" -> UDP 06 01 on control port; "bottom" -> 06 02
 CAMERA = "front"
 # Display orientation after decode: 0 | 90 | 180 | 270 (clockwise)
-VIDEO_ROTATE = 180
+VIDEO_ROTATE = 270
+# Drop incomplete / length-mismatched / bad-marker JPEGs instead of showing them.
+# Also honored by env WIFI8K_VIDEO_STRICT=1
+VIDEO_STRICT = False
+# Save assembled JPEG bytes (before decode) for offline investigation; "" disables.
+# Also honored by env WIFI8K_SAVE_JPEG=/path
+VIDEO_SAVE_JPEG = ""
+VIDEO_SAVE_JPEG_MAX = 40
 
 # --- Legacy WIFI-UFO (PROFILE = "ufo") ---
 UFO_IP = "192.168.1.1"

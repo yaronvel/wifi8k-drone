@@ -5,16 +5,14 @@ combo, fly it, watch the live video with the choices of this run and the black-b
 and on landing the run is packed into the flight log at the bottom (version, result, video, CSV, reference).
 
 Run options (the combo):
-  cal    takeoff_calibration.py  supervised takeoff-throttle probe (default; no HOLD/stabilization)
-  ref    ref_hover.py  one fixed reference picture from liftoff, sideways error on the yaw stick   (ours)
-  orb    rise10.py     picture locked in the air 2 s after takeoff, ORB + anchor frames           (ours)
-  <sha>  wall_hover.py at that commit of origin/wall-hover-pd-trim (Yaron), newest first
+  wall   wall_hover.py from this repo's main / working tree (always — never a historical git blob)
+  cal    takeoff_calibration.py  supervised takeoff-throttle probe (no HOLD/stabilization)
+  ref    ref_hover.py  one fixed reference picture from liftoff, sideways error on the yaw stick
+  orb    rise10.py     picture locked in the air 2 s after takeoff, ORB + anchor frames
+  dir    chancheck.py  per-channel direction pulses
 
-Around a commit's logic, without touching it: wall_hover.py is written to _yaron_<sha>.py and imported from
-there; companion modules from the same commit (e.g. wall_hover_vision.py) are loaded into sys.modules first so
-imports work. Its git push is switched off (the console shares the run after landing), every black-box row is
-flushed so the page can show it live, and the landing keeps the lean-back. STOP (or the space bar on the page)
-cuts the motors. The flight log is flights/console_runs.json; a copy goes to results/<day>/runs.json in the repo.
+Wall-hover always runs the algo checked out on main (on-disk files). The page shows the current git
+commit hash (HEAD, with + if dirty). STOP (or space) cuts the motors. Flight log: flights/console_runs.json.
 """
 import importlib.util, inspect, json, os, shutil, subprocess, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,8 +24,9 @@ import ufo_fly
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-PORT, BRANCH = 8765, "origin/wall-hover-pd-trim"
-SHOW_COMMITS = 300                                  # every version of Yaron's is a row in the program table
+PORT = 8765
+# cave-drone-gz wall-hover-roll-push tip this tree tracks for the wall-hover algo
+WALL_HOVER_UPSTREAM = "e3bf93bf3f193134c74abec04333d5391f583267"
 import drone_config as dcfg
 SSID = dcfg.DRONE_SSID
 HOME_SSID = dcfg.HOME_SSID or "Ori"
@@ -35,18 +34,23 @@ RUNS = os.path.join(HERE, "flights", "console_runs.json")
 FF = r"C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
 # Takeoff calibration is opt-in until P0/P1 runner guards are flight-proven.
 OURS = {
+    "wall": "wall hover (main) | אלגוריתם מהעץ הנוכחי",
     "ref": "שלנו: ייחוס קבוע (של אורי) + תיקון סיבוב | המראה של הרחפן",
     "refa": "שלנו: ייחוס קבוע (של אורי) + תיקון סיבוב | הקוד עושה ARM וממריא בגז",
     "orb": "שלנו: נעילה באוויר, ORB (rise10)",
     "cal": "שלנו: כיול גז המראה (ייעוץ, opt-in) | ARM + probe, בלי ייצוב/HOLD",
     "dir": "בדיקת כיוון לכל ערוץ: המראה, ואז פולס קטן לכל צד ב-roll, pitch, yaw, thr",
 }
-DEFAULT_PROGRAM = "ref"
+DEFAULT_PROGRAM = "wall"
 REF_FILES = {"ref": "reference_wall.png", "refy": "reference_yaron.png", "refa": "reference_wall.png", "refya": "reference_yaron.png"}
 REF_TAKEOFF = {"refa": "arm", "refya": "arm"}
 
 drone = video = None
-S = dict(running=False, pre=False, arming=False, connecting="", current=None, tele={}, log=[], ssid="", commits=[], fetch_note="", note="", internet=False)
+S = dict(
+    running=False, pre=False, arming=False, connecting="", current=None, tele={}, log=[],
+    ssid="", commits=[], fetch_note="", note="", internet=False,
+    head="", head_full="", wall_hover_upstream=WALL_HOVER_UPSTREAM[:12],
+)
 video_t, ssid_t = [0.0], [0.0]
 
 
@@ -151,18 +155,24 @@ def switch_wifi(name):
         S["connecting"] = ""
 
 
-def refresh_commits(fetch=True):
-    if fetch:
-        code, _ = sh(["git", "fetch", "-q", "origin"], cwd=REPO, timeout=25)
-        S["fetch_note"] = "" if code == 0 else "לא הצלחתי למשוך מ-GitHub (אין אינטרנט?). מוצגים הקומיטים שכבר במחשב."
-    # only the newest few of Yaron's versions in the combo (older commits stay in git and in the flight log)
-    # every branch of Yaron's (origin/wall-hover-*), newest first: he opens new branches for new ideas
-    code, out = sh(["git", "log", "--remotes=origin/wall-hover*", "-" + str(SHOW_COMMITS), "--format=%h|%ad|%ct|%s", "--date=format:%d/%m %H:%M", "--", "real/ufo/wall_hover.py"], cwd=REPO)
-    S["commits"] = [dict(zip(("sha", "time", "epoch", "subject"), ln.split("|", 3))) for ln in out.splitlines() if ln.count("|") >= 3] if code == 0 else []
+def refresh_commits(fetch=False):
+    """Refresh HEAD hash shown in the UI. Console never loads historical wall-hover blobs."""
+    del fetch  # kept for call-site compatibility (/refresh)
+    code, full = sh(["git", "rev-parse", "HEAD"], cwd=REPO)
+    code_s, short = sh(["git", "rev-parse", "--short", "HEAD"], cwd=REPO)
+    dirty = sh(["git", "status", "--porcelain"], cwd=REPO)[1].strip() != ""
+    head_short = (short.strip() if code_s == 0 else "?") + ("+" if dirty else "")
+    head_full = (full.strip() if code == 0 else "") + ("+" if dirty else "")
+    S["head"] = head_short
+    S["head_full"] = head_full
+    S["commits"] = []
+    S["fetch_note"] = ""
+    S["wall_hover_upstream"] = WALL_HOVER_UPSTREAM[:12]
     refresh_ours()
 
 
 OUR_FILES = {
+    "wall": "wall_hover.py",
     "cal": "takeoff_calibration.py",
     "ref": "ref_hover.py",
     "refy": "ref_hover.py",
@@ -175,31 +185,54 @@ our_sha, our_time = {}, {}
 
 
 def refresh_ours():
-    """The commit each of our own run options is at: the last commit on this checkout that touched its file
-    (with a + when the file on disk has changes that are not committed yet)."""
+    """Commit hash for each run option: HEAD for wall (always main), else last touch of that file.
+    Append + when the file on disk has uncommitted changes."""
+    code_h, head = sh(["git", "rev-parse", "--short", "HEAD"], cwd=REPO)
+    head = head.strip() if code_h == 0 else "?"
+    code_t, head_meta = sh(
+        ["git", "log", "-1", "--format=%ad|%ct", "--date=format:%d/%m %H:%M"], cwd=REPO
+    )
+    when_h, epoch_h = (head_meta.strip().split("|") + ["", "0"])[:2] if head_meta.strip() else ("", "0")
     for prog, fname in OUR_FILES.items():
-        code, out = sh(["git", "log", "-1", "--format=%h|%ad|%ct", "--date=format:%d/%m %H:%M", "--", "real/ufo/" + fname], cwd=REPO)
-        sha, when, epoch = (out.strip().split("|") + ["?", "", "0"])[:3] if out.strip() else ("?", "", "0")
         dirty = sh(["git", "status", "--porcelain", "--", "real/ufo/" + fname], cwd=REPO)[1].strip() != ""
+        if prog == "wall":
+            our_sha[prog] = head + ("+" if dirty else "")
+            our_time[prog] = (when_h, int(epoch_h) if epoch_h.isdigit() else 0)
+            continue
+        code, out = sh(
+            ["git", "log", "-1", "--format=%h|%ad|%ct", "--date=format:%d/%m %H:%M", "--", "real/ufo/" + fname],
+            cwd=REPO,
+        )
+        sha, when, epoch = (out.strip().split("|") + ["?", "", "0"])[:3] if out.strip() else ("?", "", "0")
         our_sha[prog] = sha + ("+" if dirty else "")
         our_time[prog] = (when, int(epoch) if epoch.isdigit() else 0)
 
 
 def options():
-    """One row per commit, commit number first, newest first (ours and Yaron's together)."""
-    rows = [(our_time.get(k, ("", 0))[1], k, f"{our_sha.get(k, '?')} | {our_time.get(k, ('', 0))[0]} | {v}") for k, v in OURS.items()]
-    rows += [(int(c.get("epoch") or 0), c["sha"], f"{c['sha']} | {c['time']} | ירון | {c['subject']}") for c in S["commits"]]
-    rows.sort(key=lambda r: -r[0])
+    """Run options from this checkout only (wall = main working tree)."""
+    rows = [
+        (our_time.get(k, ("", 0))[1], k, f"{our_sha.get(k, '?')} | {our_time.get(k, ('', 0))[0]} | {v}")
+        for k, v in OURS.items()
+    ]
+    # wall first, then newest-touched among the rest
+    rows.sort(key=lambda r: (0 if r[1] == "wall" else 1, -r[0]))
     return [[k, label] for _, k, label in rows]
 
 
 def programs():
-    """The program table: one row per version, newest first (ours and Yaron's together)."""
-    rows = [dict(key=k, sha=our_sha.get(k, "?"), time=our_time.get(k, ("", 0))[0], epoch=our_time.get(k, ("", 0))[1],
-                 who="שלנו", desc=v.replace("שלנו: ", "")) for k, v in OURS.items()]
-    rows += [dict(key=c["sha"], sha=c["sha"], time=c["time"], epoch=int(c.get("epoch") or 0), who="ירון", desc=c["subject"])
-             for c in S["commits"]]
-    rows.sort(key=lambda r: -r["epoch"])
+    """Program table: working-tree options only."""
+    rows = [
+        dict(
+            key=k,
+            sha=our_sha.get(k, "?"),
+            time=our_time.get(k, ("", 0))[0],
+            epoch=our_time.get(k, ("", 0))[1],
+            who="main" if k == "wall" else "שלנו",
+            desc=v.replace("שלנו: ", ""),
+        )
+        for k, v in OURS.items()
+    ]
+    rows.sort(key=lambda r: (0 if r["key"] == "wall" else 1, -r["epoch"]))
     return rows
 
 
@@ -267,56 +300,44 @@ def code_default(src, flag, fallback):
     return float(m.group(1)) if m else fallback
 
 
-def load_commit(sha):
-    """-> (module, source). Imported from the commit's own file, unchanged.
-
-    wall_hover may import companions (wall_hover_vision). Those are materialised from the
-    *same* commit into sys.modules before wall_hover runs, so _yaron_<sha>.py imports work.
-    """
-    code, src = sh(["git", "show", f"{sha}:real/ufo/wall_hover.py"], cwd=REPO)
-    if code != 0:
-        raise RuntimeError("cannot read wall_hover.py at " + sha)
-
+def load_wall_main():
+    """-> (module, source). Always load wall_hover* from the working tree (main), never git history."""
     companions_loaded = []
-    # Companions first (same commit). Order: vision/core/runtime, then takeoff calibration
-    # (wall_hover.run_loop defaults to calibration and imports takeoff_calibration).
     for companion in (
         "wall_hover_vision.py",
         "wall_hover_core.py",
         "wall_hover_runtime.py",
         "takeoff_calibration.py",
     ):
-        c_code, c_src = sh(["git", "show", f"{sha}:real/ufo/{companion}"], cwd=REPO)
-        if c_code != 0:
+        c_path = os.path.join(HERE, companion)
+        if not os.path.isfile(c_path):
             continue
         mod_name = companion[:-3]
-        c_path = os.path.join(HERE, f"_yaron_{sha}_{mod_name}.py")
-        with open(c_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(c_src)
         sys.modules.pop(mod_name, None)
         c_spec = importlib.util.spec_from_file_location(mod_name, c_path)
         c_mod = importlib.util.module_from_spec(c_spec)
         sys.modules[mod_name] = c_mod
         c_spec.loader.exec_module(c_mod)
-        companions_loaded.append(f"{mod_name}@{sha}")
+        companions_loaded.append(mod_name)
 
-    path = os.path.join(HERE, f"_yaron_{sha}.py")
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(src)
-    sys.modules.pop(f"_yaron_{sha}", None)
-    spec = importlib.util.spec_from_file_location(f"_yaron_{sha}", path)
+    path = os.path.join(HERE, "wall_hover.py")
+    with open(path, encoding="utf-8", newline="\n") as f:
+        src = f.read()
+    sys.modules.pop("wall_hover", None)
+    spec = importlib.util.spec_from_file_location("wall_hover", path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[f"_yaron_{sha}"] = mod
+    sys.modules["wall_hover"] = mod
     spec.loader.exec_module(mod)
-    for name in ("push_flight_artifacts_to_git", "push_reference_to_git"):        # never git-push in the air
+    for name in ("push_flight_artifacts_to_git", "push_reference_to_git"):
         if hasattr(mod, name):
             setattr(mod, name, lambda out_dir: None)
     mod.csv = FlushCsv()
     real_note = mod.note
     mod.note = lambda m: (real_note(m), log(m))[0]
+    sha = S.get("head") or our_sha.get("wall") or "HEAD"
     mod._console_loaded_from = sha
     mod._console_companions = list(companions_loaded)
-    log(f"console load_commit {sha}: companions={companions_loaded or ['(none)']}")
+    log(f"console load_wall_main {sha}: companions={companions_loaded or ['(none)']}")
     return mod, src
 
 
@@ -416,9 +437,12 @@ def run_flight(program):
         secs, trim = rise10.HOVER_DEFAULT_S, 0                  # rise10 main(): --hover, --pitch-trim 0
     elif program == "dir":
         secs, trim = 0, 0                                       # chancheck: fixed plan of pulses
-    else:
-        mod, src = load_commit(program)
+    elif program == "wall":
+        refresh_commits(False)
+        mod, src = load_wall_main()
         secs, trim = code_default(src, "--fly", 10.0), int(code_default(src, "--pitch-trim", 0.0))
+    else:
+        raise RuntimeError(f"unknown program {program!r} (console only runs main working-tree options)")
     entry = dict(id="", when=time.strftime("%Y-%m-%d %H:%M:%S"), program=program, commit=our_sha.get(program, program),
                  label=label_of(program), secs=secs, trim=trim,
                  result="", held="")
@@ -473,8 +497,8 @@ def _run_code(program, entry, mod, src, secs, trim):
         elif program == "dir":
             import chancheck
             reason, out_dir = chancheck.fly(drone, video, keys)
-        else:                                    # as in its main(): controller, matcher, run_loop, then its landing
-            # Diagnostic default: zero learned trim (wall_hover --load-trim restores trim.json).
+        elif program == "wall":
+            # wall_hover from working tree (main): controller, matcher, run_loop, then landing.
             trim_vec = (
                 mod.default_flight_trim(False)
                 if hasattr(mod, "default_flight_trim")
@@ -498,15 +522,6 @@ def _run_code(program, entry, mod, src, secs, trim):
 
             if "on_safety_action" in sig.parameters:
                 call_kw["on_safety_action"] = _safety_cb
-            # Pre-flight: long-lived console keeps one ufo_fly import + Video/Drone.
-            # load_commit() refreshes wall_hover* from Git but NOT ufo_fly — so a
-            # console started before take_if_newer existed still has a stale Video
-            # class even after selecting a newer commit. Reload ufo_fly from disk
-            # and recreate Video only (never recreate/disconnect Drone mid-session
-            # beyond this pre-flight Video swap). After pulling ufo_fly.py changes,
-            # restarting the console process remains the reliable requirement.
-            # (Does not implement commit-specific ufo_fly loading; keep compatible
-            # with simpler process-global driver refresh.)
             if not callable(getattr(video, "take_if_newer", None)) or not callable(
                 getattr(video, "camera_stats", None)
             ):
@@ -542,15 +557,15 @@ def _run_code(program, entry, mod, src, secs, trim):
                 f"ufo_fly_file={getattr(ufo_fly, '__file__', '?')} "
                 f"ping_api={callable(getattr(drone, 'get_link_snapshot', None))}"
             )
-            # Ensure Wi-Fi diagnostics on the long-lived drone before this flight.
             ensure_drone_tx_observability(drone)
             reason, out_dir = mod.run_loop(
                 drone, video, secs, ctrl, os.path.join(HERE, "wall_flow_v3.py"), keys,
                 **call_kw,
             )
-            # Older commits: land after return. New commits: already landed via callback.
             if reason != "stop" and not safety_done["v"]:
                 land_like_code()
+        else:
+            raise RuntimeError(f"unknown program {program!r}")
     except BaseException as e:                           # also SystemExit from a program's die()
         reason = "שגיאה בקוד: " + repr(e)
         log(traceback.format_exc()[-600:])
@@ -635,7 +650,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  <span id="selp" class="selp"></span>
  <button id="fly" onclick="runStop()">הרצה</button>
  <button id="stop" onclick="key('stop')">כבה מנועים (רווח)</button>
- <button class="small" onclick="post('/refresh')">רענן קומיטים</button>
+ <button class="small" onclick="post('/refresh')">רענן קומיט</button>
  <button class="small" id="w_drone" onclick="post('/wifi',{to:'drone'})">התחבר לרחפן</button>
  <span id="lamps" style="display:flex;gap:6px"></span>
  <span id="net" style="font-size:13px;color:#aab"></span>
@@ -848,13 +863,14 @@ function viewTick(s){
  const pc=s.pc_age<5, ok=pc&&s.drone_age<2&&s.video_age<2, c=s.current, t=s.tele||{};
  $('fly').style.display='none'; $('prog').disabled=!!s.running;
  const sel=s.options.find(o=>c&&o[0]===c.program); if(s.running&&sel) $('prog').value=sel[0];
- $('status').textContent=!pc?'המחשב שמחובר לרחפן לא מחובר כרגע':(s.running?(s.pre?'מצלם שנייה לפני ההמראה...':('בטיסה: '+Math.floor(s.elapsed)+' שניות')):(ok?'הרחפן מוכן (צפייה בלבד)':'אין קשר לרחפן'));
+ const headTxt=s.head?(' | commit '+s.head):'';
+ $('status').textContent=(!pc?'המחשב שמחובר לרחפן לא מחובר כרגע':(s.running?(s.pre?'מצלם שנייה לפני ההמראה...':('בטיסה: '+Math.floor(s.elapsed)+' שניות')):(ok?'הרחפן מוכן (צפייה בלבד)':'אין קשר לרחפן')))+headTxt;
  $('status').style.color=!pc?'#f25757':(s.running?'#f0b429':(ok?'#3ccf5a':'#f25757'));
- if(pc&&s.connecting&&!s.running){ $('status').textContent=s.connecting; $('status').style.color='#f0b429'; }
+ if(pc&&s.connecting&&!s.running){ $('status').textContent=s.connecting+headTxt; $('status').style.color='#f0b429'; }
  const lamp=(on,tx)=>'<span style="padding:6px 10px;border-radius:14px;font-size:13px;font-weight:600;background:'+(on?'#1f5f33':'#5a2626')+'">'+tx+(on?' ✓':' ✗')+'</span>';
  $('lamps').innerHTML=lamp(pc,'מחשב הרחפן')+lamp(ok,'רחפן');
- $('net').innerHTML='צפייה בלבד. במחשב של הרחפן: <a href="http://localhost:8765/">פתח את השליטה</a> (או אשר בדפדפן גישה לרשת המקומית)';
- $('cur').innerHTML=c?kv({'קומיט':c.commit,'מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim}):'<b>עוד לא הורצה טיסה</b><span></span>';
+ $('net').innerHTML=(s.head?('main @ '+esc(s.head)+' | '):'')+'צפייה בלבד. במחשב של הרחפן: <a href="http://localhost:8765/">פתח את השליטה</a> (או אשר בדפדפן גישה לרשת המקומית)';
+ $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim}):kv({'HEAD':s.head||'?'});
  if(s.running) drawMix(t.out_roll,t.out_pitch,t.out_thr,t.out_yaw); else drawMix();
  $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,
     'סיבוב שנשלח':t.out_yaw,'גלגול שנשלח':t.out_roll,'עלרוד שנשלח':t.out_pitch,'גז שנשלח':t.out_thr}):'<b>יופיע בזמן הטיסה</b><span></span>';
@@ -871,7 +887,7 @@ async function flowLoad(){ if(!$('flow')) return;
  flowA=ra&&ra.doc; flowB=rb&&rb.doc; drawFlow(ra,rb);
  if((ra&&!ra.doc&&!ra.error)||(b&&rb&&!rb.doc&&!rb.error)) flowWait=setTimeout(flowLoad,3000);
 }
-const GH='https://github.com/oricohen792/cave-drone-gz/commit/';
+const GH='https://github.com/yaronvel/wifi8k-drone/commit/';
 const shaOf=d=>String(d.commit||'').replace('+','');
 function fieldMap(d,i){ const o={}; ((d&&d.logic[i]||{}).fields||[]).forEach(f=>o[f.k]=f); return o; }
 function drawFlow(ra,rb){
@@ -922,17 +938,18 @@ async function tick(){
   if(VIEW){ viewTick(s); runs(); setTimeout(tick,300); return; }
   $('fly').style.display='';
   $('fly').textContent=s.running?'עצור':'הרצה'; $('fly').style.background=s.running?'#b7791f':'#2fa84f';
-  $('status').textContent=s.running?(s.pre?'מצלם שנייה לפני ההמראה...':s.arming?'ARM: מפעיל מנועים...':('רץ: '+Math.floor(s.elapsed)+' שניות')):(ok?'מוכן להרצה':'אין קשר לרחפן (רשת: '+(s.ssid||'לא מחובר')+')');
+  const headTxt=s.head?(' | commit '+s.head):'';
+  $('status').textContent=(s.running?(s.pre?'מצלם שנייה לפני ההמראה...':s.arming?'ARM: מפעיל מנועים...':('רץ: '+Math.floor(s.elapsed)+' שניות')):(ok?'מוכן להרצה':'אין קשר לרחפן (רשת: '+(s.ssid||'לא מחובר')+')'))+headTxt;
   $('status').style.color=s.running?'#f0b429':(ok?'#3ccf5a':'#f25757');
-  if(s.connecting&&!s.running){ $('status').textContent=s.connecting; $('status').style.color='#f0b429'; }
+  if(s.connecting&&!s.running){ $('status').textContent=s.connecting+headTxt; $('status').style.color='#f0b429'; }
   $('fly').disabled=!s.running&&!ok; $('prog').disabled=s.running;
   const onD=s.ssid===s.drone_ssid;
   $('w_drone').style.display=onD&&!s.connecting?'none':''; $('w_drone').disabled=s.running||!!s.connecting;
   $('w_drone').textContent=s.connecting?'מתחבר...':'התחבר לרחפן';
   const lamp=(on,t)=>'<span style="padding:6px 10px;border-radius:14px;font-size:13px;font-weight:600;background:'+(on?'#1f5f33':'#5a2626')+'">'+t+(on?' ✓':' ✗')+'</span>';
   $('lamps').innerHTML=lamp(ok,'רחפן')+lamp(s.internet,'אינטרנט');
-  $('net').textContent=onD?(ok?'':'מחכה לתשובה ולווידאו מהרחפן...'):'המחשב לא מחובר לרשת של הרחפן';
-  $('cur').innerHTML=c?kv({'קומיט':c.commit,'מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):'<b>עוד לא הורצה טיסה מאז שהאתר עלה</b><span></span>';
+  $('net').textContent=(s.head?('main @ '+s.head+(s.wall_hover_upstream?' (algo '+s.wall_hover_upstream+')': '')+' | '):'')+(onD?(ok?'':'מחכה לתשובה ולווידאו מהרחפן...'):'המחשב לא מחובר לרשת של הרחפן');
+  $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):kv({'HEAD':s.head||'?','algo upstream':s.wall_hover_upstream||''});
   const t=s.tele||{};
   if(s.running) drawMix(t.out_roll,t.out_pitch,t.out_thr,t.out_yaw); else drawMix();
   $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,
@@ -1216,7 +1233,7 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/fly":
             ready = drone.last_reply and time.time() - drone.last_reply < 2 and video_t[0] and time.time() - video_t[0] < 2
             prog = str(d.get("program", "") or DEFAULT_PROGRAM)
-            valid = prog in OURS or any(c["sha"] == prog for c in S["commits"])
+            valid = prog in OURS
             if S["running"] or not ready or not valid:
                 self._send(409, b'{"ok":false}'); return
             threading.Thread(target=run_flight, args=(prog,), daemon=True).start()

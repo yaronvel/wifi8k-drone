@@ -3,12 +3,28 @@
 This repo is `cave-drone-gz` (wall-hover-roll-push + main UI) adapted for the
 **WIFI_8K_W488b11** drone (UDP 8090 control, UDP 8080 MJPEG), not the old WIFI-UFO stack.
 
+**Wall-hover algo source:** `cave-drone-gz` commit
+`e3bf93bf3f193134c74abec04333d5391f583267` (`wall-hover-roll-push`). The console
+always flies `wall_hover.py` from this repo’s working tree / `main` (never a
+historical SHA). The UI shows the current `HEAD` hash.
+
 Config: `real/ufo/drone_config.py` (`DRONE_SSID`, `DRONE_IP`, `TAKEOFF_THR`,
 `CAMERA=front`, `VIDEO_ROTATE=180`, …).
 
 **Video quality:** the WiFi feed is typically **VGA MJPEG** over UDP 8080 — “4K/HD”
 on the box is marketing. Scaling the window up does not add detail. The console
 prints the real `WxH` once the first frame arrives.
+
+**MJPEG UDP framing:** each datagram has an 8-byte header (frame SN + EOF flag) and
+the last fragment carries a 5-byte trailer with a little-endian JPEG length. The
+receiver strips those and never mixes frame SNs. Optional strict mode drops
+incomplete/corrupt assemblies instead of showing them:
+
+```bash
+WIFI8K_VIDEO_STRICT=1 WIFI8K_SAVE_JPEG=/tmp/wifi8k_jpg python console.py
+# or offline integrity probe (no motors):
+python wifi8k_video_probe.py --seconds 8 --strict --save /tmp/wifi8k_jpg
+```
 
 ## One-time setup
 

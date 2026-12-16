@@ -26,6 +26,7 @@ import pygame
 from vision_hold import VisionHold
 from target_hold import TargetHold
 import drone_config as dcfg
+from wifi8k_mjpeg import Wifi8kMjpegAssembler
 
 PROFILE = getattr(dcfg, "PROFILE", "wifi8k")
 WIFI8K = PROFILE == "wifi8k"
@@ -45,6 +46,14 @@ if WIFI8K:
     # 06 01 = front / first; 06 02 = bottom / second (KY UFO / E88 family)
     CAM_SELECT = b"\x06\x01" if CAMERA != "bottom" else b"\x06\x02"
     VIDEO_ROTATE = int(getattr(dcfg, "VIDEO_ROTATE", 180))
+    _strict_env = os.environ.get("WIFI8K_VIDEO_STRICT", "").strip().lower()
+    VIDEO_STRICT = _strict_env in ("1", "true", "yes", "on") or bool(
+        getattr(dcfg, "VIDEO_STRICT", False)
+    )
+    VIDEO_SAVE_JPEG = os.environ.get("WIFI8K_SAVE_JPEG", "").strip() or str(
+        getattr(dcfg, "VIDEO_SAVE_JPEG", "") or ""
+    )
+    VIDEO_SAVE_JPEG_MAX = int(getattr(dcfg, "VIDEO_SAVE_JPEG_MAX", 40))
 else:
     IP = dcfg.UFO_IP
     PORT = dcfg.UFO_CONTROL_PORT
@@ -58,6 +67,9 @@ else:
     CAMERA = "front"
     CAM_SELECT = b"\x06\x01"
     VIDEO_ROTATE = 90  # UFO sensor mounted on its side
+    VIDEO_STRICT = False
+    VIDEO_SAVE_JPEG = ""
+    VIDEO_SAVE_JPEG_MAX = 0
 
 AMOUNTS = {1: 35, 2: 70, 3: 120}
 FENCE_PX = 170
@@ -540,6 +552,13 @@ class Video:
         self.frames_overwritten = 0
         self._interframe_ms = deque(maxlen=120)
         self._read_ms = deque(maxlen=120)
+        self._mjpeg = None
+        if WIFI8K:
+            self._mjpeg = Wifi8kMjpegAssembler(
+                strict=VIDEO_STRICT,
+                save_dir=VIDEO_SAVE_JPEG or None,
+                save_max=VIDEO_SAVE_JPEG_MAX,
+            )
         threading.Thread(target=self._loop, daemon=True, name="ufo_video").start()
 
     def latest_snapshot(self):
@@ -575,7 +594,7 @@ class Video:
         above_100 = (
             100.0 * sum(1 for v in intervals if v > 100.0) / len(intervals) if intervals else None
         )
-        return {
+        out = {
             "camera_fps_rolling": fps,
             "camera_frames_decoded": decoded,
             "camera_frames_overwritten": overwritten,
@@ -588,6 +607,9 @@ class Video:
             "camera_latest_frame_id": None if latest is None else int(latest.frame_id),
             "camera_latest_decode_t": None if latest is None else float(latest.decode_t),
         }
+        if self._mjpeg is not None:
+            out.update(self._mjpeg.stats())
+        return out
 
     def _publish(self, image, decode_t, read_duration_ms, interframe_ms):
         with self._lock:
@@ -622,9 +644,15 @@ class Video:
         return image
 
     def _loop_wifi8k_mjpeg(self):
-        """MJPEG over UDP VIDEO_PORT; app-mode 42 76 + camera select on control port."""
-        buf = bytearray()
+        """MJPEG over UDP VIDEO_PORT; app-mode 42 76 + camera select on control port.
+
+        Fragments use an 8-byte header + optional 5-byte EOF trailer (see wifi8k_mjpeg).
+        Latest-frame only — no reorder queue / no added latency.
+        """
+        asm = self._mjpeg or Wifi8kMjpegAssembler(strict=VIDEO_STRICT)
+        self._mjpeg = asm
         logged_size = False
+        stats_t = time.time()
         while not self.stop.is_set():
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(0.5)
@@ -648,41 +676,50 @@ class Video:
                             pass
                         continue
                     t_read1 = time.monotonic()
-                    buf.extend(chunk)
-                    while True:
-                        start = buf.find(b"\xff\xd8")
-                        if start < 0:
-                            buf.clear()
-                            break
-                        if start:
-                            del buf[:start]
-                        end = buf.find(b"\xff\xd9", 2)
-                        if end < 0:
-                            break
-                        jpg = bytes(buf[: end + 2])
-                        del buf[: end + 2]
-                        image = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                        if image is None:
-                            continue
-                        image = self._orient(image)
-                        if not logged_size:
-                            h, w = image.shape[:2]
-                            print(f"video: {w}x{h}  camera={CAMERA}  rotate={VIDEO_ROTATE}")
-                            logged_size = True
-                        decode_t = t_read1
-                        inter = 0.0
-                        if self._last_decode_t is not None:
-                            inter = 1000.0 * max(0.0, decode_t - self._last_decode_t)
-                        self._last_decode_t = decode_t
-                        self._publish(
-                            image,
-                            decode_t,
-                            1000.0 * max(0.0, t_read1 - t_read0),
-                            inter,
+                    assembled = asm.push(chunk)
+                    if assembled is None:
+                        continue
+                    image = cv2.imdecode(
+                        np.frombuffer(assembled.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
+                    )
+                    image_ok = image is not None
+                    if not asm.note_decode(assembled, image_ok):
+                        continue
+                    image = self._orient(image)
+                    if not logged_size:
+                        h, w = image.shape[:2]
+                        print(
+                            f"video: {w}x{h}  camera={CAMERA}  rotate={VIDEO_ROTATE}  "
+                            f"strict={asm.strict}"
                         )
-                        n += 1
-                        if time.time() - t0 > 1:
-                            self.fps, n, t0 = n / (time.time() - t0), 0, time.time()
+                        logged_size = True
+                    decode_t = t_read1
+                    inter = 0.0
+                    if self._last_decode_t is not None:
+                        inter = 1000.0 * max(0.0, decode_t - self._last_decode_t)
+                    self._last_decode_t = decode_t
+                    self._publish(
+                        image,
+                        decode_t,
+                        1000.0 * max(0.0, t_read1 - t_read0),
+                        inter,
+                    )
+                    n += 1
+                    if time.time() - t0 > 1:
+                        self.fps, n, t0 = n / (time.time() - t0), 0, time.time()
+                    if time.time() - stats_t >= 2.0:
+                        s = asm.stats()
+                        print(
+                            "mjpeg: "
+                            f"pkts={s['mjpeg_pkts_rx']} miss={s['mjpeg_pkts_missing']} "
+                            f"ooo={s['mjpeg_pkts_ooo']} dup={s['mjpeg_pkts_dup']} "
+                            f"ok={s['mjpeg_frames_complete']} bad={s['mjpeg_frames_incomplete']} "
+                            f"silent_corrupt={s['mjpeg_jpeg_silent_corrupt']} "
+                            f"strict_drop={s['mjpeg_frames_discarded_strict']} "
+                            f"bytes_p50={s['mjpeg_frame_bytes_p50']} "
+                            f"valid_fps={s['mjpeg_valid_fps']}"
+                        )
+                        stats_t = time.time()
             finally:
                 sock.close()
                 ctl.close()
