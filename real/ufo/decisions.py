@@ -4,6 +4,8 @@ Reference pictures are resolved from the reference's own camera frame id (and op
 capture timestamp), not from the first successful measurement that happened to use that
 reference_id. Older recordings without camera_frame_id still fall back to filename
 prefix matching on reference_id / frame_id.
+
+CSV / frames resolve from packed results/<day>/… and from local flights/<id>/….
 """
 from __future__ import annotations
 
@@ -11,11 +13,29 @@ import bisect
 import csv
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NEEDED = ("frame_id", "reference_id", "measurement_age_ms")
 _FRAME_RE = re.compile(r"^(\d+)_t([0-9.]+)\.jpg$")
+
+
+def resolve_csv(rel: str) -> Optional[str]:
+    """Absolute path for a run's black-box CSV under results/ or flights/."""
+    rel = (rel or "").replace("\\", "/").lstrip("/")
+    if not rel or ".." in rel.split("/"):
+        return None
+    candidates = [os.path.join(HERE, "results", *rel.split("/"))]
+    if rel.startswith("flights/"):
+        candidates.append(os.path.join(HERE, *rel.split("/")))
+    base = rel.rsplit("/", 1)[-1]
+    if base.endswith(".csv") and base != "log.csv":
+        stem = base[:-4]
+        candidates.append(os.path.join(HERE, "flights", stem, "log.csv"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def has_decisions(csv_path: str) -> bool:
@@ -31,7 +51,8 @@ def runs(load_runs):
     """The flights that have the per-decision log, newest first."""
     out = []
     for r in reversed(load_runs()):
-        if r.get("csv") and has_decisions(os.path.join(HERE, "results", *r["csv"].split("/"))):
+        path = resolve_csv(r["csv"]) if r.get("csv") else None
+        if path and has_decisions(path):
             out.append(
                 dict(
                     id=r["id"],
@@ -41,6 +62,8 @@ def runs(load_runs):
                     label=r.get("label"),
                     result=r.get("result"),
                     csv=r["csv"],
+                    video=r.get("video"),
+                    frames=r.get("frames"),
                 )
             )
     return out
@@ -89,37 +112,56 @@ def _resolve_ref_frame(
     row: Dict[str, str],
 ) -> Optional[str]:
     """Resolve the actual reference image file for a reference_id."""
-    # Prefer explicit camera frame id columns when present (new recordings).
-    for key in (
-        "primary_reference_id",
-        "reference_used_for_measurement",
-        "reference_id",
-    ):
-        v = row.get(key)
-        if v is None or v == "" or v == rid:
-            continue
     rid_n = _num(rid)
     if rid_n is not None:
         fid = int(rid_n)
         if fid in by_id:
             return by_id[fid]
-    # Optional capture timestamp for the reference itself.
     ref_cap = _num(row.get("reference_capture_timestamp"))
     if ref_cap is not None and names:
         return _nearest_by_time(names, times, ref_cap)
     return None
 
 
+def _frames_dir_for(run: Dict[str, Any], csv_rel: str) -> Tuple[str, str]:
+    """-> (absolute frames dir, /media-relative frames_dir). Empty if none."""
+    rid = str(run.get("id") or "")
+    candidates: List[Tuple[str, str]] = []
+    if csv_rel and "/" in csv_rel and not csv_rel.startswith("flights/"):
+        day = csv_rel.split("/")[0]
+        name = os.path.basename(csv_rel)[:-4]
+        candidates.append(
+            (os.path.join(HERE, "results", day, name + "-frames"), f"{day}/{name}-frames")
+        )
+    if rid:
+        candidates.append(
+            (os.path.join(HERE, "flights", rid, "frames"), f"flights/{rid}/frames")
+        )
+        day = rid[:8] if len(rid) >= 8 and rid[:8].isdigit() else ""
+        if day:
+            candidates.append(
+                (os.path.join(HERE, "results", day, rid + "-frames"), f"{day}/{rid}-frames")
+            )
+    for abs_d, rel in candidates:
+        if not os.path.isdir(abs_d):
+            continue
+        try:
+            if any(n.lower().endswith((".jpg", ".jpeg")) for n in os.listdir(abs_d)):
+                return abs_d, rel
+        except OSError:
+            continue
+    return "", ""
+
+
 def data(run) -> Dict[str, Any]:
     """-> {rows, frames_dir, refs, primary_refs, candidate_refs, backup_refs}."""
-    day, name = run["csv"].split("/")[0], os.path.basename(run["csv"])[:-4]
-    rows = list(
-        csv.DictReader(
-            open(os.path.join(HERE, "results", *run["csv"].split("/")), encoding="utf-8", errors="replace")
-        )
-    )
-    fdir = os.path.join(HERE, "results", day, name + "-frames")
-    files = sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []
+    csv_rel = run["csv"]
+    csv_path = resolve_csv(csv_rel)
+    if not csv_path:
+        raise FileNotFoundError(csv_rel)
+    rows = list(csv.DictReader(open(csv_path, encoding="utf-8", errors="replace")))
+    fdir_abs, frames_dir = _frames_dir_for(run, csv_rel)
+    files = sorted(os.listdir(fdir_abs)) if fdir_abs else []
     names, times, by_id = _parse_frame_files(files)
 
     out = []
@@ -127,8 +169,6 @@ def data(run) -> Dict[str, Any]:
     primary_refs: Dict[str, Optional[str]] = {}
     candidate_refs: Dict[str, Optional[str]] = {}
     backup_refs: Dict[str, Optional[str]] = {}
-    # Legacy fallback map: first successful measurement frame per reference_id
-    # (only used when the reference's own camera frame file is missing).
     legacy_first: Dict[str, Optional[str]] = {}
 
     for k, r in enumerate(rows):
@@ -136,15 +176,15 @@ def data(run) -> Dict[str, Any]:
         cam_id = _num(r.get("camera_frame_id"))
         if cam_id is not None and int(cam_id) in by_id:
             fr = by_id[int(cam_id)]
-            cap = times[names.index(fr)] if fr in names else (_num(r.get("camera_capture_timestamp")) or (t - (age or 0) / 1000.0))
+            cap = times[names.index(fr)] if fr in names else (
+                _num(r.get("camera_capture_timestamp")) or (t - (age or 0) / 1000.0)
+            )
         else:
-            # Prefer decoder timestamp / recorded capture time over age back-calculation.
             cap = _num(r.get("camera_capture_timestamp"))
             if cap is None:
                 cap = _num(r.get("frame_capture_time"))
             if cap is None:
                 cap = (t or 0.0) - (age or 0.0) / 1000.0
-            # Measured picture: by camera/process frame_id when available.
             fid = _num(r.get("frame_id"))
             if fid is not None and int(fid) in by_id:
                 fr = by_id[int(fid)]
@@ -181,6 +221,21 @@ def data(run) -> Dict[str, Any]:
                 age_ms=r.get("measurement_age_ms"),
                 proc_ms=r.get("processing_duration_ms"),
                 ref=rid,
+                reference_id=rid,
+                measurement_age_ms=r.get("measurement_age_ms"),
+                processing_duration_ms=r.get("processing_duration_ms"),
+                measurement_valid=r.get("measurement_valid"),
+                tracking_state=r.get("tracking_state"),
+                match_method=r.get("match_method"),
+                inlier_count=r.get("inlier_count"),
+                reason_for_reference_change=r.get("reference_change_reason")
+                or r.get("reason_for_reference_change"),
+                reference_age_ms=r.get("reference_age_ms"),
+                pose_mode=r.get("pose_mode"),
+                time_since_absolute_ms=r.get("time_since_absolute_ms"),
+                time_since_usable_visual_ms=r.get("time_since_usable_visual_ms"),
+                liftoff_confirmed=r.get("liftoff_confirmed"),
+                yaw=r.get("yaw"),
                 ref_age_ms=r.get("reference_age_ms"),
                 ref_reason=r.get("reference_change_reason")
                 or r.get("reason_for_reference_change"),
@@ -198,6 +253,7 @@ def data(run) -> Dict[str, Any]:
                 state_reason=r.get("reason_for_state_transition"),
                 frame=fr,
                 capture_t=round(float(cap or 0.0), 3),
+                cap=round(float(cap or 0.0), 3),
                 primary_ref=r.get("primary_reference_id", rid),
                 candidate_ref=r.get("candidate_reference_id", ""),
                 backup_ref=r.get("backup_reference_id", ""),
@@ -205,14 +261,13 @@ def data(run) -> Dict[str, Any]:
             )
         )
 
-    # Fill any still-missing refs from legacy first-success map (older CSVs).
     for rid, fr in legacy_first.items():
         if rid not in refs or refs[rid] is None:
             refs[rid] = fr
 
     return dict(
         id=run["id"],
-        frames_dir=f"{day}/{name}-frames",
+        frames_dir=frames_dir,
         rows=out,
         refs=refs,
         primary_refs=primary_refs,

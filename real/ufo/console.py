@@ -14,7 +14,7 @@ Run options (the combo):
 Wall-hover always runs the algo checked out on main (on-disk files). The page shows the current git
 commit hash (HEAD, with + if dirty). STOP (or space) cuts the motors. Flight log: flights/console_runs.json.
 """
-import importlib.util, inspect, json, os, shutil, subprocess, sys, threading, time, traceback
+import importlib.util, inspect, json, os, re, shutil, subprocess, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -372,14 +372,57 @@ def discover_disk_runs():
     return out
 
 
+def load_results_journals():
+    """Every results/<day>/runs.json (older packed flights), with log / frames found next to them on disk."""
+    out = []
+    root = os.path.join(HERE, "results")
+    if not os.path.isdir(root):
+        return out
+    for day in sorted(os.listdir(root)):
+        p = os.path.join(root, day, "runs.json")
+        try:
+            items = json.load(open(p, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for r in items if isinstance(items, list) else []:
+            rid = r.get("id")
+            if not rid:
+                continue
+            r = dict(r)
+            d = rid[:8]
+            if not r.get("log") and os.path.isfile(os.path.join(root, d, rid + "-log.json")):
+                r["log"] = f"{d}/{rid}-log.json"
+            fr = os.path.join(root, d, rid + "-frames")
+            if not r.get("dec_frames") and os.path.isdir(fr):
+                r["dec_frames"] = f"{d}/{rid}-frames"
+            out.append(r)
+        # Packed flights that never made it into that day's runs.json.
+        listed = {r.get("id") for r in out}
+        for fn in sorted(os.listdir(os.path.join(root, day))):
+            m = re.match(r"^(\d{8}-\d{6}-[a-z]+)\.csv$", fn)
+            if not m or m.group(1) in listed:
+                continue
+            rid = m.group(1)
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(rid[:15], "%Y%m%d-%H%M%S"))
+            r = dict(id=rid, when=when, program=rid.split("-")[2], commit="", label=rid,
+                     result="(results/ only)", csv=f"{day}/{fn}")
+            for key, suffix in (("video", ".mp4"), ("reference", "-reference.jpg"), ("log", "-log.json"),
+                                ("flow_video", "-refnow.mp4")):
+                if os.path.isfile(os.path.join(root, day, rid + suffix)):
+                    r[key] = f"{day}/{rid}{suffix}"
+            if os.path.isdir(os.path.join(root, day, rid + "-frames")):
+                r["dec_frames"] = f"{day}/{rid}-frames"
+            out.append(r)
+    return out
+
+
 def load_runs():
-    """Journal + any local flights/ folders missing from the journal. Local disk only."""
-    journal = load_runs_journal()
+    """Journal + results/<day>/runs.json + any local flights/ folders missing from them. Local disk only."""
     by_id = {}
-    for r in journal:
+    for r in load_results_journals() + load_runs_journal():
         key = r.get("id") or r.get("video") or r.get("when")
         if key:
-            by_id[key] = dict(r)
+            by_id[key] = dict(by_id.get(key, {}), **r)
     for disk in discover_disk_runs():
         key = disk["id"]
         if key not in by_id:
@@ -756,7 +799,7 @@ def _run_code(program, entry, mod, src, secs, trim):
     if out_dir and os.path.isdir(out_dir):
         threading.Thread(target=pack, args=(entry, out_dir), daemon=True).start()
     else:
-        runs = load_runs(); runs.append(entry); save_runs(runs)
+        runs = load_runs_journal(); runs.append(entry); save_runs(runs)
 
 
 _rise_note = rise10.note
@@ -814,6 +857,13 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  .fb .tm{font-size:12px}.fb li.chg{background:#5a4a12;border-radius:4px}
  .fb .nt{font-size:11px;color:#8b93a3;direction:ltr;text-align:left;margin-top:4px;white-space:pre-wrap}
  .farr{text-align:center;color:#6b7383;font-size:14px;line-height:12px;margin:2px 0}
+ .dpics{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}.dpics img{width:100%;border-radius:8px;background:#000;min-height:120px}
+ .dinfo{font-size:12px;color:#cfd6e4;margin:6px 0;direction:ltr;text-align:left;font-family:Consolas,monospace}
+ .dtw{max-height:48vh;overflow:auto;padding:4px}table.dtab{font-size:12px;font-family:Consolas,monospace;direction:ltr}
+ table.dtab th,table.dtab td{padding:3px 6px;white-space:nowrap;text-align:right}table.dtab th{position:sticky;top:0;background:#1f242c}
+ table.dtab tr{cursor:pointer}table.dtab tr:hover td{background:#232c3d}table.dtab tr.sel td{background:#2f3d24}
+ table.dtab td.bad{color:#f25757;font-weight:700}table.dtab td.newref{color:#f0b429;font-weight:700}
+ .dtab tr.ground td{background:#3a1d1d}.dtab tr.air td{background:#173a24}.dtab tr.sel td{outline:2px solid #7fb0ff}
 </style></head><body><div class="page">
 <div class="bar">
  <select id="prog" style="display:none"></select>
@@ -821,6 +871,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  <label>גז המראה<input id="takeoff_thr" type="number" min="129" max="254" step="1" title="absolute thr 129..254 (center 128). Also sets wall-hover climb = thr−128" style="width:72px"></label>
  <button id="fly" onclick="runStop()">הרצה</button>
  <button id="stop" onclick="key('stop')">כבה מנועים (רווח)</button>
+ <a id="histlink" href="/?decisions" target="_blank" style="font-size:14px">הסרטונים, הלוגים וההחלטות ↗</a>
  <button class="small" onclick="post('/refresh')">רענן קומיט</button>
  <button class="small" id="w_drone" onclick="post('/wifi',{to:'drone'})">התחבר לרחפן</button>
  <span id="lamps" style="display:flex;gap:6px"></span>
@@ -867,9 +918,25 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  <div class="mixnote">לחיצה על שורה מנגנת את ה־JPEG frames מהדיסק. לא צריך חיבור לרחפן.</div>
  <table><thead><tr><th>מתי</th><th>קומיט</th><th>מה הורץ</th><th>שניות (קוד)</th><th>נטייה (קוד)</th><th>איך נגמר</th><th>החזיק</th><th>קבצים</th></tr></thead><tbody id="runs"></tbody></table>
  </div>
+<div id="decpage" style="display:none">
+ <div class="bar"><a href="/">← למסך ההרצה</a><b>כל הריצות</b><span class="mixnote">לחיצה על ריצה: הסרטון, הלוג וההחלטות שלה מופיעים מתחת לטבלה</span></div>
+ <div class="card" style="max-height:38vh;overflow:auto;padding:0"><table class="pt" id="runtab" dir="ltr" style="width:100%">
+  <thead><tr><th>run</th><th>result</th><th>git</th><th>description</th><th>video</th></tr></thead><tbody id="runrows"></tbody></table></div>
+ <div id="runhead" class="selp" style="margin:10px 0 4px"></div>
+</div>
+<div id="decview" style="display:none">
+ <div class="card" style="margin-top:10px"><h2>כל ההחלטות של הריצה <span class="mixnote">(לחיצה על שורה: התמונה שנמדדה, הייחוס, והסרטון קופץ לרגע הזה. חצים למעלה / למטה = החלטה קודמת / הבאה)</span></h2></div>
+ <div class="dpics">
+  <div class="card"><h2>התמונה שעליה נמדדה ההחלטה</h2><div style="position:relative"><img id="dfimg" onload="decArrow()" style="display:block"><canvas id="dfarr" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none"></canvas></div><div class="dinfo" id="dfinfo"></div></div>
+  <div class="card"><h2>תמונת הייחוס שאליה הושוותה</h2><img id="drimg"><div class="dinfo" id="drinfo"></div></div>
+ </div>
+ <div class="card dtw"><table class="dtab"><thead><tr><th>#</th><th>t</th><th>frame</th><th>age ms</th><th>proc ms</th><th>ref</th><th>ref reason</th><th>state</th><th>valid</th><th>method</th><th>inliers</th><th>x</th><th>y</th><th>s</th><th>roll</th><th>pitch</th><th>thr</th><th>yaw</th><th>phase</th><th>pose</th><th>command</th></tr></thead><tbody id="drows"></tbody></table></div>
+ <div class="mixnote" id="dsum"></div>
+</div>
 </div>
 <script>
 const $=id=>document.getElementById(id); let lastLog='', lastProgs='', lastRuns='';
+const DECMODE=location.search.indexOf('decisions')>=0;
 let API='';
 const post=(u,b)=>fetch(API+u,{method:'POST',body:JSON.stringify(b||{})});
 const key=k=>{ if(!VIEW) post('/key',{k}); };
@@ -917,7 +984,7 @@ document.addEventListener('change',e=>{
 });
 let RUNS=[], mode='live', rec=null, recRows=[], recHead=[];
 let recLog=[], lastRef='', lastLogN=-1;
-function live(){ stopSteps(); stopFramePlayer(); useFrames=false; mode='live'; rec=null; $('rref').style.display='none'; $('rvo').style.display='none'; lastLogN=-1; const v=$('rv'); v.pause(); v.style.display='none'; $('rctl').style.display='none'; $('cam').style.display='block'; $('cam').src=API+'/stream?'+Date.now(); }
+function live(){ stopSteps(); stopFramePlayer(); useFrames=false; mode='live'; rec=null; $('rref').style.display='none'; $('rvo').style.display='none'; if($('decview')) $('decview').style.display='none'; DD=null; lastLogN=-1; const v=$('rv'); v.pause(); v.style.display='none'; $('rctl').style.display='none'; $('cam').style.display='block'; if(!DECMODE) $('cam').src=API+'/stream?'+Date.now(); }
 // replay controls: the video is 20 frames a second, one frame = 0.05 s
 const FRAME=0.05;
 function seek(sec){
@@ -984,15 +1051,15 @@ function startFramePlay(){
 async function openRun(i){
  const x=RUNS[i];
  const hasFrames=x&&x.frames&&x.frames.length;
- if(!x||(!x.video&&!hasFrames)){ alert('לריצה הזו אין סרטון / תמונות'); return; }
- if(isRunning) return;                                   // never while something flies
+ if(!x||(!x.video&&!hasFrames&&!x.csv)){ alert('לריצה הזו אין סרטון / תמונות / CSV'); return; }
+ if(isRunning&&!DECMODE) return;                                   // never while something flies
  stopFramePlayer(); useFrames=false; frameList=[];
  mode='replay'; rec=x; const v=$('rv');
- $('rctl').style.display='flex'; $('rvo').style.display='block';
+ $('rctl').style.display=(x.video||hasFrames)?'flex':'none'; $('rvo').style.display=(x.video||hasFrames)?'block':'none';
  recLog=[]; if(x.log){ try{ recLog=await (await fetch(API+'/media/'+x.log)).json(); }catch(e){} }
  $('rref').style.display=x.refs&&x.refs.length?'block':'none';
  recRows=[]; recHead=[];
- if(x.csv){ const t=await (await fetch(API+'/media/'+x.csv)).text(); const L=t.trim().split(/\\r?\\n/); recHead=L[0].split(','); recRows=L.slice(1).map(l=>l.split(',')); }
+ if(x.csv){ try{ const t=await (await fetch(API+'/media/'+x.csv)).text(); const L=t.trim().split(/\\r?\\n/); recHead=L[0].split(','); recRows=L.slice(1).map(l=>l.split(',')); }catch(e){} }
  // OpenCV writes FMP4/mp4v — browsers cannot play it. Prefer local JPEG frames/.
  if(hasFrames){
   useFrames=true;
@@ -1001,14 +1068,17 @@ async function openRun(i){
   $('cam').style.display='block';
   $('rpos').oninput=function(){ stopFramePlayer(); showFrame(+this.value); };
   showFrame(0);
- }else{
+ }else if(x.video){
   $('cam').style.display='none'; v.style.display='block';
   v.src=API+'/media/'+x.video;
   v.onerror=()=>{ alert('הווידאו לא נתמך בדפדפן (mp4v). אין תיקיית frames לריצה הזו.'); };
   v.currentTime=0;
   $('rpos').oninput=function(){ const vv=$('rv'); if(isFinite(vv.duration)) vv.currentTime=this.value/1000*vv.duration; };
+ }else{
+  $('cam').style.display='none'; v.style.display='none';
  }
- showRec(); window.scrollTo({top:0,behavior:'smooth'});
+ if(x.csv){ $('decview').style.display='block'; decLoad(x); } else { $('decview').style.display='none'; DD=null; }
+ showRec(); if(!DECMODE) window.scrollTo({top:0,behavior:'smooth'});
 }
 function recRow(){ if(!recRows.length) return null; const t=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime; const i=Math.min(recRows.length-1,Math.floor(t*20)); const o={}; recHead.forEach((h,k)=>o[h]=recRows[i][k]); return o; }
 function drawArrows(t){
@@ -1075,7 +1145,7 @@ async function runs(){
 const held=x=>parseFloat(String(x.held||'0'))||0;
 function runFiles(x){
  return ((x.frames&&x.frames.length)||x.video?'<span style="color:#7fb0ff">▶ וידאו</span> ':'')+(x.log?'<a href="'+API+'/media/'+x.log+'" target="_blank" onclick="event.stopPropagation()">לוג</a> ':'')+
-  (x.csv?'<a href="'+API+'/media/'+x.csv+'" target="_blank" onclick="event.stopPropagation()">CSV</a> ':'')+(x.reference?'<a href="'+API+'/media/'+x.reference+'" target="_blank" onclick="event.stopPropagation()">ייחוס</a>':'')+
+  (x.csv?'<a href="'+API+'/media/'+x.csv+'" target="_blank" onclick="event.stopPropagation()">CSV</a> <a href="'+API+'/?decisions#'+encodeURIComponent(x.id||'')+'" target="_blank" onclick="event.stopPropagation()">החלטות</a> ':'')+(x.reference?'<a href="'+API+'/media/'+x.reference+'" target="_blank" onclick="event.stopPropagation()">ייחוס</a>':'')+
   (x.frames&&x.frames.length?' <span class="mixnote">'+x.frames.length+' frames</span>':'');
 }
 function runRow(x,i){
@@ -1188,7 +1258,7 @@ async function tick(){
 
   const ok=s.drone_age<2&&s.video_age<2, c=s.current;
   isRunning=s.running;
-  if(s.running&&mode==='replay') live();                   // a run started: back to the live picture
+  if(s.running&&mode==='replay'&&!DECMODE) live();                   // a run started: back to the live picture
   if(mode==='replay'){
     const playing=useFrames?framePlaying:(!$('rv').paused||!!stepTimer);
     $('fly').style.display=''; $('fly').textContent=playing?'Stop':'Play';
@@ -1229,6 +1299,105 @@ window.addEventListener('load',()=>{
  runs();
  setTimeout(()=>{ if(mode!=='replay') $('cam').src=API+'/stream?'+Date.now(); },50);
 });
+
+// ---- decisions mode (?decisions): CSV rows with measured frame + reference picture ----
+let DD=null, dcur=0;
+if(DECMODE){
+ ['fly','stop','w_drone','lamps','net','histlink'].forEach(i=>$(i)&&($(i).style.display='none'));
+ document.querySelectorAll('.bar label').forEach(l=>l.style.display='none');
+ document.querySelectorAll('.bar button.small').forEach(b=>b.style.display='none');
+ document.querySelectorAll('.page > .bar').forEach(b=>b.style.display='none');
+ document.querySelectorAll('.page > .note').forEach(n=>n.style.display='none');
+ document.querySelectorAll('.page > .card').forEach(c=>c.style.display='none');
+ const pg=document.querySelector('.page'); pg.insertBefore($('decpage'), pg.firstChild); $('decpage').style.display='block';
+ // Keep the live/replay pane so video + black box still show under the selected run.
+ decInit();
+}
+async function decInit(){
+ let list=[]; try{ list=await (await fetch(API+'/dec/runs')).json(); }catch(e){ list=[]; }
+ // Prefer decision-capable runs; fall back to all RUNS with csv.
+ RUNS=await (await fetch(API+'/runs')).json(); lastRuns=JSON.stringify(RUNS);
+ const hasDec=new Set(list.map(d=>d.id));
+ const r=RUNS.map((x,i)=>[x,i]).filter(([x])=>x.csv||x.video||(x.frames&&x.frames.length)).reverse();
+ $('runrows').innerHTML=r.map(([x,i])=>'<tr class="pr" id="run'+i+'" onclick="pickRun('+i+')"><td class="num">'+esc(String(x.when||'').slice(5,16))+'</td><td>'+esc(x.result||'')+'</td><td class="num">'+esc(String(x.commit||x.program||'').slice(0,8))+'</td><td>'+esc(x.label||'')+'</td><td>'+((x.frames&&x.frames.length)||x.video?'▶':'')+(hasDec.has(x.id)?' <span style="color:#3ccf5a">החלטות</span>':'')+'</td></tr>').join('')||'<tr><td colspan="5">אין עדיין ריצות</td></tr>';
+ const want=decodeURIComponent(location.hash.slice(1)), k=r.findIndex(([x])=>x.id===want);
+ if(r.length) pickRun(r[k>=0?k:0][1], k>=0);
+}
+function pickRun(i,scroll=true){
+ document.querySelectorAll('#runrows tr.sel').forEach(t=>t.classList.remove('sel')); const row=$('run'+i); if(row) row.classList.add('sel');
+ const x=RUNS[i]||{}; $('runhead').textContent='ריצה '+String(x.when||'').slice(0,16)+'  ·  '+(x.commit||x.program||'')+'  ·  '+(x.result||'');
+ openRun(i); if(scroll) setTimeout(()=>$('runhead').scrollIntoView({behavior:'smooth'}),300);
+}
+async function decLoad(x){
+ const res=await fetch(API+'/dec/data?id='+encodeURIComponent(x.id));
+ if(!res.ok){ DD=null; $('dsum').textContent='אין נתוני החלטות לריצה הזו (או שה־CSV עוד לא זמין)'; $('drows').innerHTML=''; return; }
+ const d=await res.json();
+ const img=f=>f?(API+'/media/'+d.frames_dir+'/'+f):'';
+ // Normalize field names used by the table / pictures.
+ const rows=(d.rows||[]).map(z=>({
+  ...z,
+  reference_id:z.reference_id||z.ref||'',
+  measurement_age_ms:z.measurement_age_ms||z.age_ms||'',
+  processing_duration_ms:z.processing_duration_ms||z.proc_ms||'',
+  measurement_valid:z.measurement_valid||z.valid||'',
+  tracking_state:z.tracking_state||z.state||'',
+  match_method:z.match_method||z.method||'',
+  inlier_count:z.inlier_count||z.inliers||'',
+  reason_for_reference_change:z.reason_for_reference_change||z.ref_reason||'',
+  cap: (z.cap!=null?+z.cap:(z.capture_t!=null?+z.capture_t:NaN))
+ }));
+ DD={id:d.id||x.id, rows, refs:d.refs||{}, img, frames_dir:d.frames_dir||''}; dcur=0; decDraw(); decShow(0,false);
+}
+function inWords(z){
+ if(['arming','post_arm'].includes(z.phase)) return 'arming motors';
+ const amt=v=>{ const a=Math.abs(v); return a>=50?'strong ':a<20?'slight ':''; };
+ const part=(v,pos,neg)=>{ v=+v; if(isNaN(v)||Math.abs(v)<5) return ''; return amt(v)+(v>0?pos:neg); };
+ const w=[part(z.pitch,'forward','back'),part(z.roll,'right','left'),part(z.thr,'up','down'),part(z.yaw,'turn right','turn left')].filter(Boolean);
+ return w.length?w.join(' + '):'hold';
+}
+const airOf=z=>{ if(z.liftoff_confirmed!==undefined&&z.liftoff_confirmed!=='') return z.liftoff_confirmed==='1'||z.liftoff_confirmed==='True';
+  if(['arming','post_arm'].includes(z.phase)) return false; return null; };
+function decDraw(){ let prev=null;
+ $('drows').innerHTML=DD.rows.map((z,k)=>{ const nr=prev!==null&&z.reference_id!==prev; prev=z.reference_id; const age=+z.measurement_age_ms, pr=+z.processing_duration_ms;
+  const air=airOf(z);
+  return '<tr data-k="'+k+'" onclick="decShow('+k+')"'+(air===true?' class="air"':air===false?' class="ground"':'')+'><td>'+k+'</td><td>'+esc(z.t)+'</td><td>'+esc(z.frame_id)+'</td><td'+(age>300?' class="bad"':'')+'>'+(isNaN(age)?'':Math.round(age))+'</td>'
+   +'<td'+(pr>100?' class="bad"':'')+'>'+(isNaN(pr)?'':Math.round(pr))+'</td><td'+(nr?' class="newref"':'')+'>'+esc(z.reference_id)+'</td><td>'+esc(z.reason_for_reference_change)+'</td>'
+   +'<td'+(z.tracking_state&&z.tracking_state!=='TRACKING'?' class="bad"':'')+'>'+esc(z.tracking_state)+'</td><td'+(z.measurement_valid!=='1'&&z.measurement_valid!=='True'?' class="bad"':'')+'>'+esc(z.measurement_valid)+'</td>'
+   +'<td>'+esc(z.match_method)+'</td><td>'+esc(z.inlier_count)+'</td><td>'+esc(z.x)+'</td><td>'+esc(z.y)+'</td><td>'+esc(z.s)+'</td><td>'+esc(z.roll)+'</td><td>'+esc(z.pitch)+'</td><td>'+esc(z.thr)+'</td>'+(z.yaw!==undefined&&z.yaw!==''?'<td>'+esc(z.yaw)+'</td>':'<td style="color:#8b93a3" title="fixed yaw=128">0*</td>')+'<td>'+esc(z.phase)+'</td>'
+   +'<td>'+esc(z.pose_mode||'')+'</td><td style="white-space:nowrap">'+esc(inWords(z))+'</td></tr>'; }).join('');
+ const ages=DD.rows.map(z=>+z.measurement_age_ms).filter(v=>!isNaN(v)).sort((a,b)=>a-b);
+ $('dsum').textContent=DD.rows.length+' החלטות | גיל תמונה חציוני '+Math.round(ages[Math.floor(ages.length/2)]||0)+' ms | '+Object.keys(DD.refs).length+' תמונות ייחוס';
+}
+function decArrow(){
+ const im=$('dfimg'), c=$('dfarr'); if(!DD||!im.clientWidth) return; const z=DD.rows[dcur];
+ const W=im.clientWidth, H=im.clientHeight; c.width=W; c.height=H; const g=c.getContext('2d'); g.clearRect(0,0,W,H);
+ if(z.x===undefined||z.x==='') return;
+ const k=W/320, x=+z.x, y=+z.y, sc=+z.s||1, cx=W/2, cy=H/2, ex=cx+x*k, ey=cy+y*k, ok=z.measurement_valid==='1'||z.measurement_valid==='True';
+ const col=ok?'#ff4d4d':'#9aa3b2';
+ g.strokeStyle='rgba(255,255,255,0.7)'; g.lineWidth=1; g.beginPath(); g.moveTo(cx-8,cy); g.lineTo(cx+8,cy); g.moveTo(cx,cy-8); g.lineTo(cx,cy+8); g.stroke();
+ g.strokeStyle=col; g.fillStyle=col; g.lineWidth=3; g.beginPath(); g.moveTo(cx,cy); g.lineTo(ex,ey); g.stroke();
+ const a=Math.atan2(ey-cy,ex-cx), L=Math.hypot(ex-cx,ey-cy); if(L>6){ g.beginPath(); g.moveTo(ex,ey); g.lineTo(ex-12*Math.cos(a-0.4),ey-12*Math.sin(a-0.4)); g.lineTo(ex-12*Math.cos(a+0.4),ey-12*Math.sin(a+0.4)); g.closePath(); g.fill(); }
+ g.strokeStyle='#3fb6ff'; g.lineWidth=2; g.beginPath(); g.arc(cx,cy,Math.max(4,40*k),0,7); g.stroke();
+ g.font='bold 14px Consolas,monospace'; g.fillStyle='#000'; g.fillRect(6,6,190,22); g.fillStyle=col;
+ g.fillText('x '+x.toFixed(1)+'  y '+y.toFixed(1)+'  s '+sc.toFixed(3)+(ok?'':'  (old)'),10,22);
+}
+function decJump(t){
+ t=Math.max(0, parseFloat(t)||0);
+ if(useFrames){ stopFramePlayer(); showFrame(Math.round(t*FRAME_FPS)); rctlShow(); return; }
+ const v=$('rv'); if(!v.src) return; stopSteps(); v.pause(); v.currentTime=t;
+}
+function decShow(k,jump=true){ if(!DD||!DD.rows.length) return; dcur=Math.max(0,Math.min(DD.rows.length-1,k)); const z=DD.rows[dcur];
+ document.querySelectorAll('#drows tr').forEach(tr=>tr.classList.toggle('sel',+tr.dataset.k===dcur));
+ const tr=document.querySelector('#drows tr[data-k="'+dcur+'"]'); if(tr) tr.scrollIntoView({block:'nearest'});
+ $('dfimg').src=DD.img(z.frame); decArrow();
+ const cap=isFinite(z.cap)?z.cap.toFixed(2):'?';
+ $('dfinfo').textContent='decision #'+dcur+' at t='+z.t+'s | frame '+z.frame_id+' taken at '+cap+'s ('+Math.round(+z.measurement_age_ms||0)+' ms old) | '+z.tracking_state+((z.measurement_valid==='1'||z.measurement_valid==='True')?'':' INVALID')+' | '+(z.match_method||'')+' '+(z.inlier_count||'')+' pts | ref '+(z.reference_id||'?');
+ const rf=DD.refs[z.reference_id]; $('drimg').src=rf?DD.img(rf):'';
+ $('drinfo').textContent='reference '+z.reference_id+' | '+(z.reason_for_reference_change||'')+' | ref age '+(z.reference_age_ms||z.ref_age_ms||'')+' ms'+(rf?'':' (no valid picture for it)');
+ if((!DECMODE||mode==='replay')&&DD.id===(rec&&rec.id)&&jump) decJump(z.t);
+}
+document.addEventListener('keydown',e=>{ if(!DECMODE&&(!$('decview')||$('decview').style.display==='none')) return; if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)) return; if(e.key==='ArrowDown'){e.preventDefault();decShow(dcur+1);} else if(e.key==='ArrowUp'){e.preventDefault();decShow(dcur-1);} });
+
 tick();
 </script></body></html>"""
 
@@ -1402,7 +1571,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/":
+        if self.path == "/" or self.path.startswith("/?"):
             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/ping":
             self._send(200, b'{"console":true}')
@@ -1420,10 +1589,13 @@ class H(BaseHTTPRequestHandler):
             rel = self.path[len("/media/"):].split("?")[0]
             runs = load_runs()
             allowed = {r.get(k) for r in runs for k in ("video", "flow_video", "csv", "reference", "log")} | \
-                {f for r in runs for _, f in (r.get("refs") or [])}
+                {f for r in runs for _, f in (r.get("refs") or [])} | \
+                {f for r in runs for f in (r.get("frames") or [])}
             path = resolve_media_rel(rel)
-            # Local flights/ (incl. frames/*.jpg) always allowed when the file exists on disk.
-            local_ok = bool(path and rel.startswith("flights/"))
+            # Local flights/, packed *-frames/, and flights/*/frames/ are allowed when the file exists.
+            local_ok = bool(path and (
+                rel.startswith("flights/") or "-frames/" in rel or "/frames/" in rel
+            ))
             if (rel not in allowed and not local_ok) or not path:
                 self.send_error(404); return
             ext = rel.rsplit(".", 1)[-1].lower()
@@ -1486,8 +1658,12 @@ class H(BaseHTTPRequestHandler):
         elif self.path.startswith("/frames/"):
             # Serve saved decision/reference frames for the decisions viewer.
             rel = self.path[len("/frames/"):].split("?")[0]
+            if ".." in rel.split("/"):
+                self.send_error(404); return
             path = os.path.join(HERE, "results", *rel.split("/"))
-            if ".." in rel.split("/") or not os.path.isfile(path):
+            if not os.path.isfile(path) and rel.startswith("flights/"):
+                path = os.path.join(HERE, *rel.split("/"))
+            if not os.path.isfile(path):
                 self.send_error(404)
                 return
             self._send(200, open(path, "rb").read(), "image/jpeg")
