@@ -456,7 +456,7 @@ def fence(m, min_ok):
 
 # Armed: hardcode thr until picture-y moves, brief stop cut, then float for wall pitch.
 # Altitude (y) stays ignored until climb is stopped AND |vy| is nearly calm, then re-lock.
-CLIMB_THR = 40.0  # hold this until y moves (positive = above stick center)
+CLIMB_THR = 112.0  # hold this until y moves (positive = above stick center)
 CLIMB_GIVE_UP = 25.0  # abort if no picture-y in this many seconds
 Y_CLIMB_PX = 10  # |picture-y| vs t0/live this far => climb started (sign can flip)
 LIFT_PX = 20  # stronger |y| move => definitely left the floor

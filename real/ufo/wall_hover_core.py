@@ -164,6 +164,14 @@ class FlightConfig:
     # Evaluated on 180637: degradation began ~3.2s, float@3.59, abs loss@3.61, land@4.43.
     # 0.35s after first bad/degraded observation aborts before impact sequence (~4.0s+).
     unconfirmed_takeoff_abort_s: float = 0.35
+    # Jump liftoff: an absolute image jump of >= jump_liftoff_px within jump_liftoff_window_s,
+    # followed by visual degradation within jump_liftoff_degrade_s, is the drone leaving the
+    # ground with motion blur (20261216-140304: ~11 px in 0.1 s, then LOST). It is handled
+    # as a climb cue (thr cut, then the absolute watchdog) instead of the 0.35 s abort.
+    # Slow ground drift (140227: ~4 px/s) and constant offsets (140150) do not qualify.
+    jump_liftoff_px: float = 6.0
+    jump_liftoff_window_s: float = 0.25
+    jump_liftoff_degrade_s: float = 0.3
     # Degraded hover bounds (absolute loss with usable LOCAL/RELATIVE).
     degraded_visual_lost_s: float = DEGRADED_HOVER_VISUAL_LOST_S
     degraded_relative_only_max_s: float = DEGRADED_HOVER_RELATIVE_ONLY_MAX_S
@@ -328,6 +336,9 @@ class FlightState:
     t_lift_evidence: Optional[float] = None
     # Unconfirmed takeoff visual-degradation timer (None = healthy / not yet degrading)
     unconfirmed_degrade_t: Optional[float] = None
+    jump_hist: List[Tuple[float, float, float]] = field(default_factory=list)  # (now, x, y)
+    jump_seen_t: Optional[float] = None
+    jump_liftoff: bool = False
     meas_kind: MeasEventKind = MeasEventKind.NONE
     # Camera arrival time in the same clock domain as `now` (receipt / virtual frame time;
     # production typically has no separate sensor-exposure timestamp).
@@ -667,6 +678,30 @@ class FlightCore:
         self._set_phase(st, Phase.DEGRADED_HOVER)
         st.flight_events.append(
             {"event": "degraded_hover_enter", "t": now - st.t0, "reason": reason}
+        )
+
+    def _declare_jump_liftoff(self, st: FlightState, cfg: FlightConfig, now: float) -> None:
+        """Same irreversible climb cue as the y_climb_px path, triggered by a jump + degrade."""
+        _, x_old, y_old = st.jump_hist[0] if st.jump_hist else (now, st.obs_x, st.obs_y)
+        jump_px = ((st.obs_x - x_old) ** 2 + (st.obs_y - y_old) ** 2) ** 0.5
+        st.jump_liftoff = True
+        st.climb_t = now
+        st.t_climb = now - st.t0
+        st.initial_climb_started = True
+        st.ramp = cfg.stop_climb_thr
+        st.climb_peak_abs_y = abs(st.obs_y)
+        st.climb_sign = 1.0 if st.obs_y >= 0.0 else -1.0
+        st.climb_lift_streak = 0
+        st.unconfirmed_degrade_t = None
+        st.flight_events.append(
+            {
+                "event": "jump_liftoff",
+                "t": now - st.t0,
+                "jump_px": round(jump_px, 2),
+                "x": round(float(st.obs_x), 2),
+                "y": round(float(st.obs_y), 2),
+                "jump_seen_age_s": round(now - float(st.jump_seen_t or now), 3),
+            }
         )
 
     def _exit_degraded_hover(self, st: FlightState, now: float, reason: str) -> None:
@@ -1326,9 +1361,24 @@ class FlightCore:
                     self._terminate(st, now, abs_reason, SafetyAction.LAND)
                     return self._decision(st, now)
 
+        if (
+            st.armed
+            and st.post_arm_ok
+            and not st.lifted
+            and not st.initial_climb_started
+            and new_valid
+            and meas is not None
+            and getattr(meas, "absolute_to_origin", False)
+        ):
+            st.jump_hist.append((now, float(st.obs_x), float(st.obs_y)))
+            st.jump_hist = [p for p in st.jump_hist if now - p[0] <= cfg.jump_liftoff_window_s]
+            _, x_old, y_old = st.jump_hist[0]
+            if ((st.obs_x - x_old) ** 2 + (st.obs_y - y_old) ** 2) ** 0.5 >= cfg.jump_liftoff_px:
+                st.jump_seen_t = now
+
         # Unconfirmed takeoff: early safe-abort when visual feedback is unreliable.
         # Relative-only / invalid / stale / DEGRADED must not be treated as healthy hover.
-        if st.armed and st.post_arm_ok and not st.lifted:
+        if st.armed and st.post_arm_ok and not st.lifted and not st.jump_liftoff:
             degrade = False
             if new_invalid or stale:
                 degrade = True
@@ -1341,7 +1391,18 @@ class FlightCore:
             elif new_valid and meas is not None and not getattr(meas, "absolute_to_origin", False):
                 # Relative-only must never refresh absolute health during takeoff.
                 degrade = True
-            if degrade:
+            if (
+                degrade
+                and not st.initial_climb_started
+                and st.jump_seen_t is not None
+                and (now - st.jump_seen_t) <= cfg.jump_liftoff_degrade_s
+            ):
+                self._declare_jump_liftoff(st, cfg, now)
+                note = ((note + "; ") if note else "") + (
+                    f"jump liftoff: image jump then visual degrade (climb cue, "
+                    f"climb_t={st.t_climb:.2f}s)"
+                )
+            elif degrade:
                 if st.unconfirmed_degrade_t is None:
                     st.unconfirmed_degrade_t = now
                     note = (note or "") + "; unconfirmed takeoff visual degrade"
