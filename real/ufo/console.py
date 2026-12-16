@@ -575,8 +575,7 @@ def pack(entry, out_dir):
                 try:
                     r = subprocess.run(
                         [FF, "-nostdin", "-loglevel", "error", "-y", "-i", src,
-                         "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                         "-vf", "scale=640:480:flags=neighbor", dst_mp4],
+                         "-c:v", "libx264", "-pix_fmt", "yuv420p", dst_mp4],
                         timeout=120,
                     )
                     ok_ff = r.returncode == 0 and os.path.isfile(dst_mp4)
@@ -1517,7 +1516,7 @@ def relay_frames(token):
             if fr is None or fr is prev:
                 time.sleep(0.03); continue
             prev = fr
-            ok, buf = cv2.imencode(".jpg", cv2.resize(fr, (480, 360)), [cv2.IMWRITE_JPEG_QUALITY, 60])
+            ok, buf = cv2.imencode(".jpg", fr, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
                 R.req("POST", "/push/frame", buf.tobytes(), "image/jpeg", timeout=4)
             time.sleep(0.1)                                 # ~6-8 frames a second is plenty for watching

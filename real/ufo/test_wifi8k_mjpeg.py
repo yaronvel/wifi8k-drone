@@ -11,11 +11,17 @@ import numpy as np
 from wifi8k_mjpeg import (
     Wifi8kMjpegAssembler,
     build_fragment_packet,
+    is_tzh,
     jpeg_markers_ok,
+    jpeg_sof_info,
+    load_datagrams,
     naive_concat_extract,
     parse_packet,
     split_jpeg_to_packets,
+    split_jpeg_to_tzh_packets,
 )
+
+TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
 
 
 def _make_jpeg(w=320, h=240, seed=0, quality=70) -> bytes:
@@ -188,6 +194,43 @@ class TestWifi8kMjpeg(unittest.TestCase):
             self.assertEqual(len(files), 1)
             with open(os.path.join(d, files[0]), "rb") as f:
                 self.assertEqual(f.read(), jpeg)
+
+    def test_tzh_real_drone_frames_decode_clean(self):
+        """Datagrams captured from WIFI_8K_W488b11: count in EOF byte 2, FFD9+pad+8-byte trailer."""
+        for name, n_pkts in (("wifi8k_tzh_frame.datagrams.bin", 6), ("wifi8k_tzh_frame2.datagrams.bin", 7)):
+            dgrams = load_datagrams(os.path.join(TESTDATA, name))
+            self.assertEqual(len(dgrams), n_pkts)
+            self.assertTrue(all(is_tzh(d) for d in dgrams))
+            asm = Wifi8kMjpegAssembler(strict=True)
+            outs = [o for o in (asm.push(d) for d in dgrams) if o is not None]
+            self.assertEqual(len(outs), 1)
+            out = outs[0]
+            self.assertTrue(out.complete, name)
+            self.assertEqual(out.expected_packets, n_pkts)
+            self.assertTrue(out.jpeg.endswith(b"\xff\xd9"))
+            self.assertEqual(asm.pkts_missing, 0)
+            info = jpeg_sof_info(out.jpeg)
+            self.assertEqual((info["width"], info["height"]), (240, 320))
+            img = cv2.imdecode(np.frombuffer(out.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(img.shape[:2], (320, 240))
+            self.assertTrue(asm.note_decode(out, True))
+            self.assertEqual(asm.jpeg_silent_corrupt, 0)
+
+    def test_tzh_lost_fragment_detected(self):
+        jpeg = _make_jpeg(w=240, h=320, seed=9, quality=80)
+        pkts = split_jpeg_to_tzh_packets(jpeg, frame_sn=3, chunk=700)
+        self.assertGreaterEqual(len(pkts), 3)
+        asm = Wifi8kMjpegAssembler(strict=True)
+        whole = [o for o in (asm.push(p) for p in pkts) if o is not None][0]
+        self.assertTrue(whole.complete)
+        self.assertEqual(whole.jpeg, jpeg)
+        dropped = pkts[:1] + pkts[2:]
+        asm2 = Wifi8kMjpegAssembler(strict=True)
+        out = [o for o in (asm2.push(p) for p in dropped) if o is not None][0]
+        self.assertFalse(out.complete)
+        self.assertEqual(asm2.pkts_missing, 1)
+        self.assertEqual(asm2.frames_length_mismatch, 1)
+        self.assertFalse(asm2.note_decode(out, True))
 
     def test_wrong_claimed_length_marked(self):
         jpeg = _make_jpeg(seed=8)

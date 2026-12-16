@@ -10,6 +10,19 @@ Packet layout (huage-driver / E88 WiFiCam reverse engineering):
   On the last fragment, the final 5 bytes are a trailer; bytes [-4:-2] are the
   little-endian uint16 total JPEG length. Payload for that packet is [8:-5].
 
+"TZH" firmware (bytes 4..6 == b"TZH", e.g. WIFI_8K_W488b11; measured with
+wifi8k_video_probe and the saved native_incoming.datagrams.bin):
+
+  byte 0     frame sequence number
+  byte 1     1 = last fragment
+  byte 2     on the last fragment: number of fragments in this frame (0 otherwise)
+  byte 3     0
+  bytes 4..6 b"TZH"
+  byte 7     0x01 here (0x00 on a 640x480 unit seen in the maritaca capture)
+
+  The last fragment ends with FFD9, zero padding to a 4-byte boundary, then 8 opaque
+  bytes (no length field). Completeness = received fragments == byte 2.
+
 The previous receiver concatenated whole UDP datagrams and scanned for FFD8/FFD9.
 That injects protocol headers into the JPEG and still feeds truncated streams to
 OpenCV, which often silently returns a partial image (horizontal band artifacts).
@@ -26,6 +39,8 @@ from typing import Deque, Dict, List, Optional
 
 HEADER_LEN = 8
 TRAILER_LEN = 5  # last fragment only; length field at [-4:-2]
+TZH_MAGIC = b"TZH"
+TZH_TRAILER_LEN = 8  # after FFD9 + zero padding to a 4-byte boundary
 
 
 @dataclass(frozen=True)
@@ -42,6 +57,7 @@ class AssembledJpeg:
     missing_hint: int
     out_of_order: int
     duplicates: int
+    expected_packets: Optional[int] = None  # TZH: fragment count announced by the EOF header
 
 
 @dataclass(frozen=True)
@@ -51,6 +67,18 @@ class PacketMeta:
     frag_hint: int  # header bytes[2:4] as LE u16 when present (discovery aid)
     payload: bytes
     raw_len: int
+    tzh: bool = False
+
+
+def is_tzh(raw: bytes) -> bool:
+    return len(raw) >= HEADER_LEN and raw[4:7] == TZH_MAGIC
+
+
+def tzh_strip_trailer(jpeg: bytes) -> bytes:
+    """Cut a TZH frame right after its EOI (FFD9 + pad + 8-byte trailer follow)."""
+    tail_start = max(0, len(jpeg) - (TZH_TRAILER_LEN + 3 + 2))
+    k = jpeg.rfind(b"\xff\xd9", tail_start)
+    return jpeg[: k + 2] if k >= 0 else jpeg
 
 
 def parse_packet(raw: bytes) -> Optional[PacketMeta]:
@@ -59,6 +87,16 @@ def parse_packet(raw: bytes) -> Optional[PacketMeta]:
         return None
     frame_sn = raw[0]
     is_eof = raw[1] == 1
+    if is_tzh(raw):
+        # Trailer is removed after reassembly (its length depends on JPEG alignment).
+        return PacketMeta(
+            frame_sn=frame_sn,
+            is_eof=is_eof,
+            frag_hint=raw[2] if is_eof else 0,
+            payload=raw[HEADER_LEN:],
+            raw_len=len(raw),
+            tzh=True,
+        )
     frag_hint = struct.unpack_from("<H", raw, 2)[0] if len(raw) >= 4 else 0
     if is_eof:
         if len(raw) < HEADER_LEN + TRAILER_LEN:
@@ -76,7 +114,7 @@ def parse_packet(raw: bytes) -> Optional[PacketMeta]:
 
 
 def eof_claimed_jpeg_len(raw: bytes) -> Optional[int]:
-    if len(raw) < HEADER_LEN + TRAILER_LEN or raw[1] != 1:
+    if len(raw) < HEADER_LEN + TRAILER_LEN or raw[1] != 1 or is_tzh(raw):
         return None
     return struct.unpack_from("<H", raw, len(raw) - 4)[0]
 
@@ -201,8 +239,12 @@ class Wifi8kMjpegAssembler:
         self.first_datagrams: List[bytes] = []
         self.first_meta: Optional[Dict[str, object]] = None
         self._cur_raw: List[bytes] = []
+        self.frames_tzh = 0
+        self._tzh_trailer_samples: Deque[str] = deque(maxlen=4)
 
         self._cur_sn: Optional[int] = None
+        self._tzh = False
+        self._expected_pkts: Optional[int] = None
         self._last_sn: Optional[int] = None  # last frame SN that started (for gap detect)
         self._buf = bytearray()
         self._pkts = 0
@@ -221,6 +263,8 @@ class Wifi8kMjpegAssembler:
         self._frag_hints.clear()
         self._seen_eof = False
         self._claimed_len = None
+        self._tzh = False
+        self._expected_pkts = None
         self._ooo = 0
         self._dup = 0
         self._missing_hint = 0
@@ -262,8 +306,14 @@ class Wifi8kMjpegAssembler:
             self._last_sn = meta.frame_sn
             self._missing_hint = skipped
 
+        if meta.tzh:
+            # No per-fragment index in TZH headers; loss is counted at EOF from byte 2.
+            self._tzh = True
+            if self._pkts == 0 and meta.payload[:2] != b"\xff\xd8":
+                self._ooo += 1
+                self.pkts_ooo += 1
         # Duplicate / OOO heuristics via frag_hint when it looks monotonic.
-        if self._frag_hints:
+        elif self._frag_hints:
             prev = self._frag_hints[-1]
             if meta.frag_hint == prev and meta.frag_hint != 0:
                 self._dup += 1
@@ -282,13 +332,16 @@ class Wifi8kMjpegAssembler:
 
         self._frag_hints.append(meta.frag_hint)
         self._buf.extend(meta.payload)
-        if self.first_jpeg is None:
+        if self._want_sample():
             self._cur_raw.append(bytes(raw))
         self._pkts += 1
 
         if meta.is_eof:
             self._seen_eof = True
-            self._claimed_len = eof_claimed_jpeg_len(raw)
+            if meta.tzh:
+                self._expected_pkts = meta.frag_hint
+            else:
+                self._claimed_len = eof_claimed_jpeg_len(raw)
             finished = self._finish_current(expect_continue=True)
             self.reset_frame()
         return finished
@@ -297,14 +350,27 @@ class Wifi8kMjpegAssembler:
         if self._cur_sn is None or self._pkts == 0:
             return None
         jpeg = bytes(self._buf)
+        if self._tzh:
+            self.frames_tzh += 1
+            if self._seen_eof:
+                stripped = tzh_strip_trailer(jpeg)
+                self._tzh_trailer_samples.append(jpeg[len(stripped):].hex())
+                jpeg = stripped
+            length_ok = self._expected_pkts is not None and self._expected_pkts == self._pkts
+            if self._expected_pkts is not None and self._pkts < self._expected_pkts:
+                miss = self._expected_pkts - self._pkts
+                self._missing_hint += miss
+                self.pkts_missing += miss
+            elif self._expected_pkts is not None and self._pkts > self._expected_pkts:
+                self._dup += self._pkts - self._expected_pkts
+                self.pkts_dup += self._pkts - self._expected_pkts
+        else:
+            length_ok = self._claimed_len is not None and self._claimed_len == len(jpeg)
         markers = jpeg_markers_ok(jpeg)
-        length_ok = (
-            self._claimed_len is not None and self._claimed_len == len(jpeg)
-        )
         complete = bool(self._seen_eof and markers and length_ok)
         if not markers:
             self.frames_bad_markers += 1
-        if self._claimed_len is not None and not length_ok:
+        if (self._claimed_len is not None or self._expected_pkts is not None) and not length_ok:
             self.frames_length_mismatch += 1
         if not self._seen_eof:
             self.frames_no_eof += 1
@@ -318,7 +384,7 @@ class Wifi8kMjpegAssembler:
             key = f"{sof['width']}x{sof['height']} q{sof['quality_est']} {sof['sampling']}"
             self.native_formats[key] = self.native_formats.get(key, 0) + 1
             self.native_last = sof
-            if self.first_jpeg is None:
+            if self._want_sample() and (self.first_jpeg is None or complete):
                 self.first_jpeg = jpeg
                 self.first_datagrams = list(self._cur_raw)
                 self.first_meta = dict(
@@ -329,6 +395,7 @@ class Wifi8kMjpegAssembler:
                     markers_ok=markers,
                     length_ok=length_ok,
                     claimed_len=self._claimed_len,
+                    expected_packets=self._expected_pkts,
                     seen_eof=self._seen_eof,
                     packets=self._pkts,
                 )
@@ -343,9 +410,14 @@ class Wifi8kMjpegAssembler:
             missing_hint=self._missing_hint,
             out_of_order=self._ooo,
             duplicates=self._dup,
+            expected_packets=self._expected_pkts,
         )
         self._maybe_save(out)
         return out
+
+    def _want_sample(self) -> bool:
+        """Keep collecting until the saved original sample is a complete frame."""
+        return self.first_meta is None or not self.first_meta.get("complete")
 
     def note_decode(self, assembled: AssembledJpeg, image_ok: bool) -> bool:
         """Record decode outcome. Returns True if the frame should be published."""
@@ -354,7 +426,8 @@ class Wifi8kMjpegAssembler:
         else:
             self.jpeg_decode_fail += 1
         corrupt = (not assembled.complete) or (not assembled.markers_ok) or (
-            assembled.claimed_len is not None and not assembled.length_ok
+            (assembled.claimed_len is not None or assembled.expected_packets is not None)
+            and not assembled.length_ok
         )
         if image_ok and corrupt:
             self.jpeg_silent_corrupt += 1
@@ -432,6 +505,8 @@ class Wifi8kMjpegAssembler:
             "mjpeg_valid_fps": round(self.effective_fps(), 2),
             "mjpeg_header_samples": list(self._header_hex_samples),
             "mjpeg_header_byte7": dict(self.header_byte7),
+            "mjpeg_frames_tzh": self.frames_tzh,
+            "mjpeg_tzh_trailer_samples": list(self._tzh_trailer_samples),
             "mjpeg_frames_no_eof": self.frames_no_eof,
             "mjpeg_native_formats": dict(self.native_formats),
             "mjpeg_native_width": None if not self.native_last else self.native_last["width"],
@@ -512,6 +587,34 @@ def split_jpeg_to_packets(
                 claimed_len=(total if last else None),
             )
         )
+    return out
+
+
+def split_jpeg_to_tzh_packets(
+    jpeg: bytes, frame_sn: int, chunk: int = 1464, *, announced: Optional[int] = None
+) -> List[bytes]:
+    """Fragment a JPEG the way TZH firmware does (count in EOF byte 2, padded 8-byte trailer)."""
+    body = jpeg + b"\x00" * (-len(jpeg) % 4) + bytes(range(1, TZH_TRAILER_LEN + 1))
+    parts = [body[i : i + chunk] for i in range(0, len(body), chunk)]
+    n = len(parts) if announced is None else int(announced)
+    out: List[bytes] = []
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        hdr = bytes([frame_sn & 0xFF, 1 if last else 0, (n & 0xFF) if last else 0, 0]) + TZH_MAGIC + b"\x01"
+        out.append(hdr + part)
+    return out
+
+
+def load_datagrams(path: str) -> List[bytes]:
+    """Read a <stem>.datagrams.bin written by save_native_sample."""
+    with open(path, "rb") as f:
+        blob = f.read()
+    out: List[bytes] = []
+    i = 0
+    while i + 2 <= len(blob):
+        n = struct.unpack_from("<H", blob, i)[0]
+        out.append(blob[i + 2 : i + 2 + n])
+        i += 2 + n
     return out
 
 
