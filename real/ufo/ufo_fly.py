@@ -342,7 +342,8 @@ class Drone:
             self.gl_air = False
             self.active = True
             self.flag, self.flag_from, self.flag_until = EMERG, time.time(), time.time() + 1.5
-            self.sticks.update(thr=0)
+            self.sticks.update(roll=128, pitch=128, yaw=128, thr=0)
+            self.motors_cut_t = time.time()
 
     def _loop(self):
         last_app = 0.0
@@ -511,6 +512,8 @@ class Drone:
 
     def land_and_stop(self):
         """Used on quit: land, throttle 0, then motors off."""
+        with self.lock:
+            self.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
         self.press(LAND, 1.0); time.sleep(1.0)
         with self.lock:
             self.sticks.update(roll=128, pitch=128, yaw=128, thr=0)

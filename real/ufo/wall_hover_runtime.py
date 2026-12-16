@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional, Tuple
 import cv2
 
 from wall_hover_core import (
+    is_abort_reason,
     ARM_TOTAL_S,
     CONTROL_PERIOD_S,
     ExternalEvents,
@@ -514,12 +515,14 @@ def run_control_loop(
         nonlocal safety_initiated, safety_t
         if safety_initiated:
             return
-        if decision.safety == SafetyAction.EMERGENCY:
+        abort = decision.safety == SafetyAction.LAND and is_abort_reason(decision.reason)
+        if decision.safety == SafetyAction.EMERGENCY or abort:
             if fly:
                 drone.emergency()
             safety_initiated = True
             safety_t = mono()
-            note(f"safety EMERGENCY at t={safety_t - t_start:.3f}s ({decision.reason})")
+            kind = "ABORT motors cut" if abort else "EMERGENCY"
+            note(f"safety {kind} at t={safety_t - t_start:.3f}s ({decision.reason})")
             if on_safety_action:
                 on_safety_action("emergency")
         elif decision.safety == SafetyAction.LAND:

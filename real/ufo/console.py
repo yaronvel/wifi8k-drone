@@ -472,6 +472,8 @@ def resolve_media_rel(rel):
 def land_like_code():
     """What wall_hover's main() does after run_loop (ufo_fly.Drone.land_and_stop): LAND 1 s, neutral sticks with
     throttle 0 for 2.5 s, motors off. Only difference: the drone link is not closed, the console keeps it."""
+    with drone.lock:
+        drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
     drone.press(ufo_fly.LAND, 1.0)
     t = time.time()
     while time.time() - t < 3.5:

@@ -94,6 +94,15 @@ class SafetyAction(str, Enum):
     LAND = "land"
 
 
+# LAND decisions that are planned endings (user key, flight time over) keep the soft land
+# sequence; every other LAND is an abort and cuts the motors at once.
+PLANNED_LAND_REASONS = ("key: land", "time is up")
+
+
+def is_abort_reason(reason) -> bool:
+    return str(reason or "") not in PLANNED_LAND_REASONS
+
+
 @dataclass
 class ExternalEvents:
     """Inputs for one control tick (deterministic)."""

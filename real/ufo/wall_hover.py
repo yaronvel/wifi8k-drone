@@ -785,6 +785,7 @@ def main():
 
     drone, video = Drone(), Video()
     flown = False
+    t_flight = time.time()
     try:
         if not wait_frame(video):
             die("no video from the drone (is the PC on the drone WiFi?)")
@@ -798,6 +799,7 @@ def main():
             ).strip().lower() in ("n", "no"):
                 die("cancelled")
             flown = True
+            t_flight = time.time()
         reason, _ = run_loop(
             drone,
             video,
@@ -813,6 +815,8 @@ def main():
         if reason == "stop" or "stop" in str(reason):
             flown = False
     finally:
+        if flown and getattr(drone, "motors_cut_t", 0.0) >= t_flight:
+            flown = False
         if flown:
             with drone.lock:
                 drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
