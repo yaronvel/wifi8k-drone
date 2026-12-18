@@ -12,7 +12,8 @@ Run options (the combo):
   dir    chancheck.py  per-channel direction pulses
 
 Wall-hover always runs the algo checked out on main (on-disk files). The page shows the current git
-commit hash (HEAD, with + if dirty). STOP (or space) cuts the motors. Flight log: flights/console_runs.json.
+commit hash (HEAD, with + if dirty). STOP (or space) cuts the motors immediately. LAND hold
+(indefinite) is the fly-button-while-running / land key path. Flight log: flights/console_runs.json.
 """
 import importlib.util, inspect, json, os, re, shutil, subprocess, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,7 @@ S = dict(
     ssid="", commits=[], fetch_note="", note="", internet=False,
     head="", head_full="", wall_hover_upstream=WALL_HOVER_UPSTREAM[:12],
     takeoff_thr=TAKEOFF_THR_DEFAULT,
+    preprocess="",
 )
 video_t, ssid_t = [0.0], [0.0]
 
@@ -730,7 +732,9 @@ def _run_code(program, entry, mod, src, secs, trim):
 
             def _safety_cb(kind):
                 safety_done["v"] = True
-                if kind == "emergency":
+                # land_hold: the control loop keeps sending LAND. Do not run the
+                # finite land sequence — it ends in emergency and then the sender goes idle.
+                if kind in ("emergency", "land_hold"):
                     return
                 land_like_code()
 
@@ -871,7 +875,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  <span id="selp" class="selp"></span>
  <label>גז המראה<input id="takeoff_thr" type="number" min="129" max="254" step="1" title="absolute thr 129..254 (center 128). Also sets wall-hover climb = thr−128" style="width:72px"></label>
  <button id="fly" onclick="runStop()">הרצה</button>
- <button id="stop" onclick="key('stop')">כבה מנועים (רווח)</button>
+ <button id="stop" onclick="key('stop')" title="Cut motors immediately (space).">כבה מנועים (רווח)</button>
  <a id="histlink" href="/?decisions" target="_blank" style="font-size:14px">הסרטונים, הלוגים וההחלטות ↗</a>
  <button class="small" onclick="post('/refresh')">רענן קומיט</button>
  <button class="small" id="w_drone" onclick="post('/wifi',{to:'drone'})">התחבר לרחפן</button>
@@ -928,10 +932,10 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
 <div id="decview" style="display:none">
  <div class="card" style="margin-top:10px"><h2>כל ההחלטות של הריצה <span class="mixnote">(לחיצה על שורה: התמונה שנמדדה, הייחוס, והסרטון קופץ לרגע הזה. חצים למעלה / למטה = החלטה קודמת / הבאה)</span></h2></div>
  <div class="dpics">
-  <div class="card"><h2>התמונה שעליה נמדדה ההחלטה</h2><div style="position:relative"><img id="dfimg" onload="decArrow()" style="display:block"><canvas id="dfarr" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none"></canvas></div><div class="dinfo" id="dfinfo"></div></div>
+  <div class="card"><h2>התמונה שעליה נמדדה ההחלטה</h2><div style="position:relative"><img id="dfimg" style="display:block"><canvas id="dfarr" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none"></canvas></div><div class="dinfo" id="dfinfo"></div></div>
   <div class="card"><h2>תמונת הייחוס שאליה הושוותה</h2><img id="drimg"><div class="dinfo" id="drinfo"></div></div>
  </div>
- <div class="card dtw"><table class="dtab"><thead><tr><th>#</th><th>t</th><th>frame</th><th>age ms</th><th>proc ms</th><th>ref</th><th>ref reason</th><th>state</th><th>valid</th><th>method</th><th>inliers</th><th>x</th><th>y</th><th>s</th><th>roll</th><th>pitch</th><th>thr</th><th>yaw</th><th>phase</th><th>pose</th><th>command</th></tr></thead><tbody id="drows"></tbody></table></div>
+ <div class="card dtw"><table class="dtab"><thead><tr><th>#</th><th>t</th><th>frame</th><th>age ms</th><th>proc ms</th><th>track</th><th>detected</th><th>ref</th><th>ref age</th><th>ref reason</th><th>land</th><th>state</th><th>valid</th><th>match method</th><th>inliers</th><th>x</th><th>y</th><th>s</th><th>roll</th><th>pitch</th><th>thr</th><th>thr_alt</th><th>thr_alt_raw</th><th>alt_cut</th><th>yaw</th><th>phase</th><th>pose</th><th>command</th></tr></thead><tbody id="drows"></tbody></table></div>
  <div class="mixnote" id="dsum"></div>
 </div>
 </div>
@@ -1089,7 +1093,7 @@ function drawArrows(t){
  if(c.width!==W||c.height!==H){ c.width=W; c.height=H; }
  const g=c.getContext('2d'); g.clearRect(0,0,W,H);
  if(!t||t.x===undefined||t.x==='') return;
- const k=W/320, x=+t.x, y=+t.y, sc=+t.s||1, cx=W/2, cy=H/2, ex=cx+x*k*3, ey=cy+y*k*3;
+ const k=W/320, x=+t.x, y=+t.y, scRaw=displayS(t), sc=isFinite(scRaw)?scRaw:(+t.s||1), cx=W/2, cy=H/2, ex=cx+x*k*3, ey=cy+y*k*3;
  g.lineWidth=4; g.strokeStyle='#ff3030'; g.fillStyle='#ff3030';
  g.beginPath(); g.moveTo(cx,cy); g.lineTo(ex,ey); g.stroke();
  const a=Math.atan2(ey-cy,ex-cx), L=14; if(Math.hypot(ex-cx,ey-cy)>3){ g.beginPath(); g.moveTo(ex,ey);
@@ -1102,7 +1106,7 @@ function drawArrows(t){
 }
 function showRec(){
  const x=rec; if(!x) return;
- { const t=recRow()||{}; drawMix(t.roll, t.pitch, t.thr, t.yaw); drawArrows(t); }
+ { const t=recRow()||{}; drawMix(displayRoll(t)||t.roll, t.pitch, t.thr, t.yaw); drawArrows(t); }
  { const playT=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime;
    const ft=parseFloat((recRow()||{}).t||playT);       // the program's own time of this frame
    const R=x.refs||[]; let ri=0; R.forEach((r,k)=>{ if(r[0]<=ft+0.001) ri=k; }); const r=R[ri];
@@ -1112,7 +1116,7 @@ function showRec(){
      $('log').textContent=L.map(l=>'+'+l[0].toFixed(1)+'s  '+l[1]).join('\\n'); $('log').scrollTop=1e9; } }
  $('cur').innerHTML=kv({'קומיט':x.commit||x.program,'מה רץ':x.label,'מתי':x.when,'שניות (קוד)':x.secs,'נטייה (קוד)':x.trim,'איך נגמר':x.result,'החזיק':x.held});
  const row=recRow()||{};
- const pick={'זמן':row.t,'שלב':row.phase,'יש תמונה':row.ok==='1'?'כן':(row.ok==='0'?'לא':''),'הצידה (px)':row.x,'גובה (px)':row.y,'גודל':row.s,'נקודות':row.n,'סיבוב':row.yaw,'גלגול':row.roll,'עלרוד':row.pitch,'גז':row.thr};
+ const pick={'זמן':row.t,'שלב':row.phase,'עיבוד':row.preprocess,'מעקב':row.track_class,'יש תמונה':row.ok==='1'?'כן':(row.ok==='0'?'לא':''),'הצידה (px)':row.x,'גובה (px)':row.y,'גודל':displaySText(row)||row.s,'פינות':row.n_detected,'התאמות':row.inlier_count||row.n,'שיטת התאמה':row.match_method,'עיבוד ms':row.processing_duration_ms,'גיל פריים ms':row.measurement_age_ms,'ייחוס':refId(row),'גיל ייחוס ms':row.reference_age_ms,'סיבת ייחוס':row.reference_change_reason,'סיבת נחיתה':row.landing_trigger_reason,'סיבוב':row.yaw,'גלגול':displayRoll(row),'עלרוד':row.pitch,'גז':row.thr};
  Object.keys(pick).forEach(k=>{ if(pick[k]===undefined||pick[k]==='') delete pick[k]; });
  $('tele').innerHTML=Object.keys(pick).length?kv(pick):'<b>אין קופסה שחורה לריצה הזו</b><span></span>';
  const playT=useFrames?(frameIdx/FRAME_FPS):$('rv').currentTime;
@@ -1137,6 +1141,7 @@ function drawMix(r,p,t,y){
   +'<div class="mixnote">מה שהקוד שלח לשלט בתמונה הזו: סטייה מ-128 בכל מקל (מהקופסה השחורה).</div>';
 }
 const kv=o=>Object.entries(o).map(([k,v])=>'<b>'+esc(k)+'</b><span>'+esc(v)+'</span>').join('');
+const refId=o=>{ if(!o) return ''; const p=(o.primary_reference_id!=null&&o.primary_reference_id!=='')?o.primary_reference_id:o.primary_ref; return (p!=null&&p!==''&&p!=='-1')?p:o.reference_id; };
 let runsT=0, PROGS=[], openP=null, userPicked=false;
 async function runs(){
  if(Date.now()-runsT<3000) return; runsT=Date.now();
@@ -1196,9 +1201,9 @@ function viewTick(s){
  const lamp=(on,tx)=>'<span style="padding:6px 10px;border-radius:14px;font-size:13px;font-weight:600;background:'+(on?'#1f5f33':'#5a2626')+'">'+tx+(on?' ✓':' ✗')+'</span>';
  $('lamps').innerHTML=lamp(pc,'מחשב הרחפן')+lamp(ok,'רחפן');
  $('net').innerHTML=(s.head?('main @ '+esc(s.head)+' | '):'')+'צפייה בלבד. במחשב של הרחפן: <a href="http://localhost:8765/">פתח את השליטה</a> (או אשר בדפדפן גישה לרשת המקומית)';
- $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim}):kv({'HEAD':s.head||'?'});
+ $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'עיבוד':s.preprocess,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim}):kv({'HEAD':s.head||'?','עיבוד':s.preprocess});
  if(s.running) drawMix(t.out_roll,t.out_pitch,t.out_thr,t.out_yaw); else drawMix();
- $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,
+ $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'עיבוד':t.preprocess||s.preprocess,'מעקב':t.track_class,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':displaySText(t)||t.s,'פינות':t.n_detected,'התאמות':t.inlier_count||t.n,'שיטת התאמה':t.match_method,'עיבוד ms':t.processing_duration_ms,'גיל פריים ms':t.measurement_age_ms,'ייחוס':refId(t),'גיל ייחוס ms':t.reference_age_ms,'סיבת ייחוס':t.reference_change_reason,'סיבת נחיתה':t.landing_trigger_reason,
     'סיבוב שנשלח':t.out_yaw,'גלגול שנשלח':t.out_roll,'עלרוד שנשלח':t.out_pitch,'גז שנשלח':t.out_thr}):'<b>יופיע בזמן הטיסה</b><span></span>';
  $('note').textContent='';
  const l=(s.log||[]).join('\\n'); if(mode!=='replay'&&l!==lastLog){lastLog=l;$('log').textContent=l;$('log').scrollTop=1e9;}
@@ -1284,10 +1289,10 @@ async function tick(){
   const lamp=(on,t)=>'<span style="padding:6px 10px;border-radius:14px;font-size:13px;font-weight:600;background:'+(on?'#1f5f33':'#5a2626')+'">'+t+(on?' ✓':' ✗')+'</span>';
   $('lamps').innerHTML=lamp(ok,'רחפן')+lamp(s.internet,'אינטרנט');
   $('net').textContent=(s.head?('main @ '+s.head+(s.wall_hover_upstream?' (algo '+s.wall_hover_upstream+')': '')+' | '):'')+(ok?'':(onD?'מחכה לתשובה ולווידאו מהרחפן...':'לא מחובר לרחפן — יומן הטיסות למטה עובד מהדיסק'));
-  $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'גז המראה':c.takeoff_thr!=null?c.takeoff_thr:s.takeoff_thr,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):kv({'HEAD':s.head||'?','algo upstream':s.wall_hover_upstream||'','גז המראה':s.takeoff_thr});
+  $('cur').innerHTML=c?kv({'קומיט':c.commit,'HEAD':s.head||'','מה רץ':c.label,'עיבוד':s.preprocess,'גז המראה':c.takeoff_thr!=null?c.takeoff_thr:s.takeoff_thr,'התחיל':c.when,'שניות':c.secs,'נטייה אחורה':c.trim,'תיקייה':(c.dir||'').split(/[\\\\/]/).pop()}):kv({'HEAD':s.head||'?','algo upstream':s.wall_hover_upstream||'','עיבוד':s.preprocess,'גז המראה':s.takeoff_thr});
   const t=s.tele||{};
   if(s.running) drawMix(t.out_roll,t.out_pitch,t.out_thr,t.out_yaw); else drawMix();
-  $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':t.s,'נקודות':t.n,
+  $('tele').innerHTML=Object.keys(t).length?kv({'זמן':t.t,'שלב':t.phase,'עיבוד':t.preprocess||s.preprocess,'מעקב':t.track_class,'יש תמונה':t.ok==='1'?'כן':(t.ok==='0'?'לא':''),'הצידה (px)':t.x,'גובה (px)':t.y,'גודל':displaySText(t)||t.s,'פינות':t.n_detected,'התאמות':t.inlier_count||t.n,'שיטת התאמה':t.match_method,'עיבוד ms':t.processing_duration_ms,'גיל פריים ms':t.measurement_age_ms,'ייחוס':refId(t),'גיל ייחוס ms':t.reference_age_ms,'סיבת ייחוס':t.reference_change_reason,'סיבת נחיתה':t.landing_trigger_reason,
      'סיבוב שנשלח':t.out_yaw,'גלגול שנשלח':t.out_roll,'עלרוד שנשלח':t.out_pitch,'גז שנשלח':t.out_thr}):'<b>יופיע בזמן הטיסה</b><span></span>';
   $('note').textContent=[s.fetch_note,s.note].filter(Boolean).join(' | ');
   const l=s.log.join('\\n'); if(l!==lastLog){lastLog=l;$('log').textContent=l;$('log').scrollTop=1e9;}
@@ -1335,8 +1340,9 @@ async function decLoad(x){
  const d=await res.json();
  const img=f=>f?(API+'/media/'+d.frames_dir+'/'+f):'';
  // Normalize field names used by the table / pictures.
- const rows=(d.rows||[]).map(z=>({
+ const raw=(d.rows||[]).map((z,i)=>({
   ...z,
+  _dec_i:i,
   reference_id:z.reference_id||z.ref||'',
   measurement_age_ms:z.measurement_age_ms||z.age_ms||'',
   processing_duration_ms:z.processing_duration_ms||z.proc_ms||'',
@@ -1347,39 +1353,93 @@ async function decLoad(x){
   reason_for_reference_change:z.reason_for_reference_change||z.ref_reason||'',
   cap: (z.cap!=null?+z.cap:(z.capture_t!=null?+z.capture_t:NaN))
  }));
- DD={id:d.id||x.id, rows, refs:d.refs||{}, img, frames_dir:d.frames_dir||''}; dcur=0; decDraw(); decShow(0,false);
+ // Control ticks reuse the same camera frame; keep only the last row per frame_id
+ // (freshest sticks/phase for that picture). Rows without a frame_id are kept as-is.
+ const lastAt=new Map();
+ raw.forEach((z,i)=>{ const f=String(z.frame_id??''); if(f!=='') lastAt.set(f,i); });
+ const rows=raw.filter((z,i)=>{
+  const f=String(z.frame_id??'');
+  return f==='' || lastAt.get(f)===i;
+ });
+ DD={id:d.id||x.id, rows, refs:d.refs||{}, img, frames_dir:d.frames_dir||'', raw_n:raw.length}; dcur=0; decDraw(); decShow(0,false);
 }
 function inWords(z){
  if(['arming','post_arm'].includes(z.phase)) return 'arming motors';
  const amt=v=>{ const a=Math.abs(v); return a>=50?'strong ':a<20?'slight ':''; };
  const part=(v,pos,neg)=>{ v=+v; if(isNaN(v)||Math.abs(v)<5) return ''; return amt(v)+(v>0?pos:neg); };
- const w=[part(z.pitch,'forward','back'),part(z.roll,'right','left'),part(z.thr,'up','down'),part(z.yaw,'turn right','turn left')].filter(Boolean);
+ const w=[part(z.pitch,'forward','back'),part(displayRoll(z),'right','left'),part(z.thr,'up','down'),part(z.yaw,'turn right','turn left')].filter(Boolean);
  return w.length?w.join(' + '):'hold';
+}
+const edgeScaleOk=z=>z&&(z.edge_normal_scale_valid==='1'||z.edge_normal_scale_valid===1)
+  && z.edge_normal_scale!==undefined && z.edge_normal_scale!=='';
+/** UI `s` is the control scale (CSV `s`), not raw edge-normal. */
+function displayS(z){
+ const v=+z.s; return isFinite(v)?v:NaN;
+}
+function displaySText(z){
+ if(z&&z.s!=null&&z.s!=='') return String(z.s);
+ const v=displayS(z); return isFinite(v)?String(v):'';
+}
+/** Applied roll after thr<0 boost (prefer requested_roll when present). */
+function displayRoll(z){
+ if(z&&z.requested_roll!=null&&z.requested_roll!=='') return String(z.requested_roll);
+ if(z&&z.roll!=null&&z.roll!=='') return String(z.roll);
+ return '';
 }
 const airOf=z=>{ if(z.liftoff_confirmed!==undefined&&z.liftoff_confirmed!=='') return z.liftoff_confirmed==='1'||z.liftoff_confirmed==='True';
   if(['arming','post_arm'].includes(z.phase)) return false; return null; };
 function decDraw(){ let prev=null;
- $('drows').innerHTML=DD.rows.map((z,k)=>{ const nr=prev!==null&&z.reference_id!==prev; prev=z.reference_id; const age=+z.measurement_age_ms, pr=+z.processing_duration_ms;
+ $('drows').innerHTML=DD.rows.map((z,k)=>{ const cur=refId(z); const nr=prev!==null&&cur!==prev; prev=cur; const age=+z.measurement_age_ms, pr=+z.processing_duration_ms;
   const air=airOf(z);
-  return '<tr data-k="'+k+'" onclick="decShow('+k+')"'+(air===true?' class="air"':air===false?' class="ground"':'')+'><td>'+k+'</td><td>'+esc(z.t)+'</td><td>'+esc(z.frame_id)+'</td><td'+(age>300?' class="bad"':'')+'>'+(isNaN(age)?'':Math.round(age))+'</td>'
-   +'<td'+(pr>100?' class="bad"':'')+'>'+(isNaN(pr)?'':Math.round(pr))+'</td><td'+(nr?' class="newref"':'')+'>'+esc(z.reference_id)+'</td><td>'+esc(z.reason_for_reference_change)+'</td>'
+  const decN=(z._dec_i!=null?z._dec_i:k);
+  return '<tr data-k="'+k+'" onclick="decShow('+k+')"'+(air===true?' class="air"':air===false?' class="ground"':'')+'><td>'+decN+'</td><td>'+esc(z.t)+'</td><td>'+esc(z.frame_id)+'</td><td'+(age>300?' class="bad"':'')+'>'+(isNaN(age)?'':Math.round(age))+'</td>'
+   +'<td'+(pr>100?' class="bad"':'')+'>'+(isNaN(pr)?'':Math.round(pr))+'</td><td>'+esc(z.track_class||'')+'</td><td>'+esc(z.n_detected||'')+'</td><td'+(nr?' class="newref"':'')+'>'+esc(cur)+'</td><td>'+esc(z.reference_age_ms||z.ref_age_ms||'')+'</td><td>'+esc(z.reason_for_reference_change)+'</td><td>'+esc(z.landing_trigger_reason||'')+'</td>'
    +'<td'+(z.tracking_state&&z.tracking_state!=='TRACKING'?' class="bad"':'')+'>'+esc(z.tracking_state)+'</td><td'+(z.measurement_valid!=='1'&&z.measurement_valid!=='True'?' class="bad"':'')+'>'+esc(z.measurement_valid)+'</td>'
-   +'<td>'+esc(z.match_method)+'</td><td>'+esc(z.inlier_count)+'</td><td>'+esc(z.x)+'</td><td>'+esc(z.y)+'</td><td>'+esc(z.s)+'</td><td>'+esc(z.roll)+'</td><td>'+esc(z.pitch)+'</td><td>'+esc(z.thr)+'</td>'+(z.yaw!==undefined&&z.yaw!==''?'<td>'+esc(z.yaw)+'</td>':'<td style="color:#8b93a3" title="fixed yaw=128">0*</td>')+'<td>'+esc(z.phase)+'</td>'
+   +'<td>'+esc(z.match_method)+'</td><td>'+esc(z.inlier_count)+'</td><td>'+esc(z.x)+'</td><td>'+esc(z.y)+'</td><td>'+esc(displaySText(z))+'</td><td>'+esc(displayRoll(z))+'</td><td>'+esc(z.pitch)+'</td><td>'+esc(z.thr)+'</td>'
+   +'<td>'+esc(z.thr_alt||'')+'</td><td>'+esc(z.thr_alt_raw||'')+'</td>'
+   +'<td'+(z.alt_cut_allow==='1'||z.alt_cut_allow===1?' style="color:#3ccf5a;font-weight:700"':'')+'>'
+   +(z.alt_cut_eligible==='1'||z.alt_cut_eligible===1?((z.alt_cut_allow==='1'||z.alt_cut_allow===1)?'ALLOW':'block'):'')+'</td>'
+   +(z.yaw!==undefined&&z.yaw!==''?'<td>'+esc(z.yaw)+'</td>':'<td style="color:#8b93a3" title="fixed yaw=128">0*</td>')+'<td>'+esc(z.phase)+'</td>'
    +'<td>'+esc(z.pose_mode||'')+'</td><td style="white-space:nowrap">'+esc(inWords(z))+'</td></tr>'; }).join('');
  const ages=DD.rows.map(z=>+z.measurement_age_ms).filter(v=>!isNaN(v)).sort((a,b)=>a-b);
- $('dsum').textContent=DD.rows.length+' החלטות | גיל תמונה חציוני '+Math.round(ages[Math.floor(ages.length/2)]||0)+' ms | '+Object.keys(DD.refs).length+' תמונות ייחוס';
+ const rawN=DD.raw_n!=null?DD.raw_n:DD.rows.length;
+ $('dsum').textContent=DD.rows.length+' פריימים (מתוך '+rawN+' טיקים) | גיל תמונה חציוני '+Math.round(ages[Math.floor(ages.length/2)]||0)+' ms | '+Object.keys(DD.refs).length+' תמונות ייחוס';
+}
+function gradRoleColor(role){
+ if(role==='sim_inlier') return '#2ecc71';
+ if(role==='trans_inlier') return '#3498db';
+ if(role==='ambiguous'||role==='weak') return '#e67e22';
+ if(role==='outlier') return '#e74c3c';
+ if(role==='gray'||role==='selected') return '#95a5a6';
+ if(role==='oob') return '#7f8c8d';
+ if(role==='reliable') return '#f1c40f';
+ return '#bdc3c7';
+}
+function drawGradientPatches(g,z,k){
+ const viz=z.joint_patch_viz||z.gradient_patch_viz; if(!viz) return;
+ viz.split(';').forEach(part=>{
+  const p=part.split(','); if(p.length<5) return;
+  const xr=+p[0], yr=+p[1], xc=+p[2], yc=+p[3], role=p[4];
+  if(!isFinite(xr)||!isFinite(yr)||!isFinite(xc)||!isFinite(yc)) return;
+  const col=role==='contrib'?'#2ecc71':gradRoleColor(role);
+  g.strokeStyle=col; g.fillStyle=col; g.lineWidth=2;
+  g.beginPath(); g.arc(xr*k, yr*k, 4, 0, 7); g.stroke();
+  g.beginPath(); g.moveTo(xr*k, yr*k); g.lineTo(xc*k, yc*k); g.stroke();
+  g.beginPath(); g.arc(xc*k, yc*k, 3, 0, 7); g.fill();
+ });
 }
 function decArrow(){
  const im=$('dfimg'), c=$('dfarr'); if(!DD||!im.clientWidth) return; const z=DD.rows[dcur];
  const W=im.clientWidth, H=im.clientHeight; c.width=W; c.height=H; const g=c.getContext('2d'); g.clearRect(0,0,W,H);
  if(z.x===undefined||z.x==='') return;
- const k=W/320, x=+z.x, y=+z.y, sc=+z.s||1, cx=W/2, cy=H/2, ex=cx+x*k, ey=cy+y*k, ok=z.measurement_valid==='1'||z.measurement_valid==='True';
+ const k=W/320, x=+z.x, y=+z.y, scRaw=displayS(z), sc=isFinite(scRaw)?scRaw:1, cx=W/2, cy=H/2, ex=cx+x*k, ey=cy+y*k, ok=z.measurement_valid==='1'||z.measurement_valid==='True';
  const col=ok?'#ff4d4d':'#9aa3b2';
+ drawGradientPatches(g,z,k);
  g.strokeStyle='rgba(255,255,255,0.7)'; g.lineWidth=1; g.beginPath(); g.moveTo(cx-8,cy); g.lineTo(cx+8,cy); g.moveTo(cx,cy-8); g.lineTo(cx,cy+8); g.stroke();
  g.strokeStyle=col; g.fillStyle=col; g.lineWidth=3; g.beginPath(); g.moveTo(cx,cy); g.lineTo(ex,ey); g.stroke();
  const a=Math.atan2(ey-cy,ex-cx), L=Math.hypot(ex-cx,ey-cy); if(L>6){ g.beginPath(); g.moveTo(ex,ey); g.lineTo(ex-12*Math.cos(a-0.4),ey-12*Math.sin(a-0.4)); g.lineTo(ex-12*Math.cos(a+0.4),ey-12*Math.sin(a+0.4)); g.closePath(); g.fill(); }
  g.strokeStyle='#3fb6ff'; g.lineWidth=2; g.beginPath(); g.arc(cx,cy,Math.max(4,40*k),0,7); g.stroke();
- g.font='bold 14px Consolas,monospace'; g.fillStyle='#000'; g.fillRect(6,6,190,22); g.fillStyle=col;
+ g.font='bold 14px Consolas,monospace'; g.fillStyle='#000'; g.fillRect(6,6,210,22); g.fillStyle=col;
  g.fillText('x '+x.toFixed(1)+'  y '+y.toFixed(1)+'  s '+sc.toFixed(3)+(ok?'':'  (old)'),10,22);
 }
 function decJump(t){
@@ -1387,17 +1447,123 @@ function decJump(t){
  if(useFrames){ stopFramePlayer(); showFrame(Math.round(t*FRAME_FPS)); rctlShow(); return; }
  const v=$('rv'); if(!v.src) return; stopSteps(); v.pause(); v.currentTime=t;
 }
+// Rapid ↑↓ aborts in-flight <img> loads and leaves a stale bitmap while the
+// caption already moved. Prefetch with a generation token; only commit the
+// latest URL. Debounce replay seeks so they don't starve the decision pics.
+let decJumpTimer=0;
+function setDecImg(img, url, onReady){
+ if(img._probe){ img._probe.onload=img._probe.onerror=null; try{ img._probe.src=''; }catch(e){} img._probe=null; }
+ const gen=(img._decGen=(img._decGen|0)+1);
+ const want=url||'';
+ img.dataset.want=want;
+ const done=()=>{ if(img._decGen!==gen) return; if(onReady) onReady(); };
+ if(!want){
+  img.dataset.have='';
+  img.removeAttribute('src');
+  done();
+  return;
+ }
+ if(img.dataset.have===want && img.complete && img.naturalWidth){ done(); return; }
+ const probe=new Image();
+ img._probe=probe;
+ probe.onload=()=>{
+  if(img._probe===probe) img._probe=null;
+  if(img._decGen!==gen || img.dataset.want!==want) return;
+  img.dataset.have=want;
+  img.src=want;
+  done();
+ };
+ probe.onerror=()=>{
+  if(img._probe===probe) img._probe=null;
+  if(img._decGen!==gen || img.dataset.want!==want) return;
+  img.dataset.have='';
+  img.removeAttribute('src');
+  done();
+ };
+ probe.src=want;
+}
 function decShow(k,jump=true){ if(!DD||!DD.rows.length) return; dcur=Math.max(0,Math.min(DD.rows.length-1,k)); const z=DD.rows[dcur];
  document.querySelectorAll('#drows tr').forEach(tr=>tr.classList.toggle('sel',+tr.dataset.k===dcur));
  const tr=document.querySelector('#drows tr[data-k="'+dcur+'"]'); if(tr) tr.scrollIntoView({block:'nearest'});
- $('dfimg').src=DD.img(z.frame); decArrow();
+ setDecImg($('dfimg'), DD.img(z.frame), ()=>{ if(DD&&DD.rows[dcur]===z) decArrow(); });
  const cap=isFinite(z.cap)?z.cap.toFixed(2):'?';
- $('dfinfo').textContent='decision #'+dcur+' at t='+z.t+'s | frame '+z.frame_id+' taken at '+cap+'s ('+Math.round(+z.measurement_age_ms||0)+' ms old) | '+z.tracking_state+((z.measurement_valid==='1'||z.measurement_valid==='True')?'':' INVALID')+' | '+(z.match_method||'')+' '+(z.inlier_count||'')+' pts | ref '+(z.reference_id||'?');
- const rf=DD.refs[z.reference_id]; $('drimg').src=rf?DD.img(rf):'';
- $('drinfo').textContent='reference '+z.reference_id+' | '+(z.reason_for_reference_change||'')+' | ref age '+(z.reference_age_ms||z.ref_age_ms||'')+' ms'+(rf?'':' (no valid picture for it)');
- if((!DECMODE||mode==='replay')&&DD.id===(rec&&rec.id)&&jump) decJump(z.t);
+ const eccBits=[z.ecc_supporting_cells,z.ecc_eligible_cells,z.ecc_required_cells].every(v=>v!==undefined&&v!=='')
+  ?(' | ecc support '+z.ecc_supporting_cells+'/'+z.ecc_eligible_cells+' need '+z.ecc_required_cells
+    +(z.ecc_support_ratio?(' ratio '+z.ecc_support_ratio):'')
+    +(z.ecc_supporting_rows?(' rows '+z.ecc_supporting_rows):'')
+    +(z.ecc_supporting_columns?(' cols '+z.ecc_supporting_columns):'')
+    +(z.ecc_flat_cells!==undefined&&z.ecc_flat_cells!==''?(' flat '+z.ecc_flat_cells):'')
+    +(z.ecc_oob_cells!==undefined&&z.ecc_oob_cells!==''?(' oob '+z.ecc_oob_cells):'')
+    +(z.ecc_disagreeing_cells!==undefined&&z.ecc_disagreeing_cells!==''?(' disagree '+z.ecc_disagreeing_cells):''))
+  :'';
+ const gradBits=(z.gradient_reliable_matches!==undefined&&z.gradient_reliable_matches!=='')
+  ?(' | grad '+z.gradient_reliable_matches+'/'+z.gradient_selected_patches
+    +' inl '+(z.gradient_consensus_inliers||'?')
+    +(z.gradient_model_type?(' '+z.gradient_model_type):'')
+    +(z.gradient_scale_valid==='1'||z.gradient_scale_valid===1?(' s='+(z.gradient_scale||'?')):' s=inv')
+    +(z.gradient_processing_ms?(' '+z.gradient_processing_ms+'ms'):'')
+    +(z.gradient_rejection_reason?(' '+z.gradient_rejection_reason):''))
+  :'';
+ const jointBits=(z.joint_contributing_patches!==undefined&&z.joint_contributing_patches!=='')
+  ?(' | joint '+z.joint_contributing_patches+'/'+z.joint_selected_patches
+    +' score '+(z.joint_best_score||'?')
+    +' mx/my/ms '+(z.joint_margin_x||'?')+'/'+(z.joint_margin_y||'?')+'/'+(z.joint_margin_scale||'?')
+    +' peakΔ '+(z.joint_peak_margin||'?')
+    +' dx '+(z.joint_dx_valid==='1'||z.joint_dx_valid===1?((z.joint_dx||'?')+' conf '+(z.joint_dx_confidence||'?')):('inv raw='+(z.joint_raw_dx||'?')+(z.joint_dx_rejection_reason?(' '+z.joint_dx_rejection_reason):'')))
+    +' dy '+(z.joint_dy_valid==='1'||z.joint_dy_valid===1?((z.joint_dy||'?')+' conf '+(z.joint_dy_confidence||'?')):('inv raw='+(z.joint_raw_dy||'?')+(z.joint_dy_rejection_reason?(' '+z.joint_dy_rejection_reason):'')))
+    +(z.joint_scale_valid==='1'||z.joint_scale_valid===1
+      ?(' joint_s='+(z.joint_scale||'?')+' conf '+(z.joint_scale_confidence||'?'))
+      :(' joint_s=inv raw='+(z.joint_raw_scale||'?')+' rawConf '+(z.joint_raw_scale_confidence||'?')+(z.joint_scale_rejection_reason?(' '+z.joint_scale_rejection_reason):'')))
+    +(z.joint_rotation_deg!==undefined&&z.joint_rotation_deg!==''
+      ?(' θ='+z.joint_rotation_deg+'° conf '+(z.joint_rotation_confidence||'?')
+        +(z.joint_rotation_boundary==='1'||z.joint_rotation_boundary===1?' BOUND':'')
+        +(z.joint_rotation_score_gain?(' Δθscore '+z.joint_rotation_score_gain):'')
+        +(z.joint_zero_rotation_score?(' zero='+z.joint_zero_rotation_score):''))
+      :'')
+    +(z.joint_competitor_x?(' cx '+z.joint_competitor_x):'')
+    +(z.joint_competitor_y?(' cy '+z.joint_competitor_y):'')
+    +(z.joint_pred_dx!==undefined&&z.joint_pred_dx!==''?(' pred '+z.joint_pred_dx+','+z.joint_pred_dy):'')
+    +(z.joint_frame_age_start_ms?(' age0 '+z.joint_frame_age_start_ms+'ms'):'')
+    +(z.joint_queue_wait_ms?(' q '+z.joint_queue_wait_ms+'ms'):'')
+    +(z.joint_total_ms?(' '+z.joint_total_ms+'ms'):'')
+    +(z.joint_rejection_reason?(' '+z.joint_rejection_reason):''))
+  :'';
+ const edgeBits=(z.edge_normal_invoked==='1'||z.edge_normal_invoked===1||edgeScaleOk(z)||(z.edge_normal_scale!==undefined&&z.edge_normal_scale!==''))
+  ?(' | edge '
+    +(edgeScaleOk(z)?('s='+z.edge_normal_scale):('s=inv'+(z.edge_normal_scale?(' raw='+z.edge_normal_scale):'')))
+    +(z.edge_normal_direction?(' dir '+z.edge_normal_direction+(z.edge_normal_direction_valid==='1'||z.edge_normal_direction_valid===1?'':'?')):'')
+    +(z.edge_normal_snr?(' snr '+z.edge_normal_snr):'')
+    +(z.edge_normal_n_inliers?(' inl '+z.edge_normal_n_inliers):'')
+    +(z.edge_normal_ms?(' '+z.edge_normal_ms+'ms'):'')
+    +(z.scale_source?(' src '+z.scale_source):'')
+    +(z.edge_normal_rejection_reason?(' '+z.edge_normal_rejection_reason):''))
+  :'';
+ const sBits=' | s='+(isFinite(displayS(z))?String(displayS(z)):(z.s!=null&&z.s!==''?String(z.s):'inv'));
+ const decN=(z._dec_i!=null?z._dec_i:dcur);
+ $('dfinfo').textContent='decision #'+decN+' at t='+z.t+'s | frame '+z.frame_id+' taken at '+cap+'s ('+Math.round(+z.measurement_age_ms||0)+' ms old) | '+z.tracking_state+((z.measurement_valid==='1'||z.measurement_valid==='True')?'':' INVALID')+' | '+(z.match_method||'')+' '+(z.inlier_count||'')+' pts | ref '+(z.reference_id||'?')+sBits+eccBits+gradBits+jointBits+edgeBits;
+ const rf=DD.refs[z.reference_id]; setDecImg($('drimg'), rf?DD.img(rf):'');
+ $('drinfo').textContent='reference '+z.reference_id
+  +' | tier '+(z.reference_quality_tier||'?')
+  +' | sharp '+(z.reference_sharpness||'?')
+  +' | cand sharp '+(z.candidate_sharpness||'-')
+  +' | '+(z.reference_acceptance_or_rejection_reason||z.reason_for_reference_change||'')
+  +' | ref age '+(z.reference_age_ms||z.ref_age_ms||'')+' ms'+(rf?'':' (no valid picture for it)');
+ if((!DECMODE||mode==='replay')&&DD.id===(rec&&rec.id)&&jump){
+  clearTimeout(decJumpTimer);
+  decJumpTimer=setTimeout(()=>{ const zz=DD&&DD.rows[dcur]; if(zz) decJump(zz.t); }, 120);
+ }
 }
-document.addEventListener('keydown',e=>{ if(!DECMODE&&(!$('decview')||$('decview').style.display==='none')) return; if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)) return; if(e.key==='ArrowDown'){e.preventDefault();decShow(dcur+1);} else if(e.key==='ArrowUp'){e.preventDefault();decShow(dcur-1);} });
+let decNavDelta=0, decNavRaf=0;
+function decNav(delta){
+ decNavDelta+=delta;
+ if(decNavRaf) return;
+ decNavRaf=requestAnimationFrame(()=>{
+  decNavRaf=0;
+  const d=decNavDelta; decNavDelta=0;
+  if(d) decShow(dcur+d);
+ });
+}
+document.addEventListener('keydown',e=>{ if(!DECMODE&&(!$('decview')||$('decview').style.display==='none')) return; if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)) return; if(e.key==='ArrowDown'){e.preventDefault();decNav(1);} else if(e.key==='ArrowUp'){e.preventDefault();decNav(-1);} });
 
 tick();
 </script></body></html>"""
@@ -1553,6 +1719,10 @@ def start_relay():
     print(f"relay: https://{RELAY_HOST}/ (view only)")
 
 
+# Browser cancelled the request (tab close, navigation, fetch abort) — not a server fault.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1563,13 +1733,19 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
 
     def do_OPTIONS(self):
-        self.send_response(204); self._cors()
-        self.send_header("Access-Control-Allow-Methods", "GET, POST"); self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Content-Length", "0"); self.end_headers()
+        try:
+            self.send_response(204); self._cors()
+            self.send_header("Access-Control-Allow-Methods", "GET, POST"); self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Content-Length", "0"); self.end_headers()
+        except _CLIENT_GONE:
+            pass
 
     def _send(self, code, body=b"", ctype="application/json"):
-        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Cache-Control", "no-store"); self._cors()
-        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        try:
+            self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Cache-Control", "no-store"); self._cors()
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        except _CLIENT_GONE:
+            pass
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/?"):
@@ -1610,21 +1786,24 @@ class H(BaseHTTPRequestHandler):
             }.get(ext, "application/octet-stream")
             data = open(path, "rb").read()
             import re as _re
-            m = _re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
-            if m:                                        # seeking in the replay video needs byte ranges
-                a = int(m.group(1)) if m.group(1) else 0
-                z = min(int(m.group(2)), len(data) - 1) if m.group(2) else len(data) - 1
-                part = data[a:z + 1]
-                self.send_response(206); self.send_header("Content-Type", ctype); self._cors()
-                self.send_header("Content-Range", f"bytes {a}-{z}/{len(data)}"); self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Length", str(len(part))); self.end_headers(); self.wfile.write(part)
-                return
-            self.send_response(200); self.send_header("Content-Type", ctype); self._cors(); self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-        elif self.path.split("?")[0] == "/stream":
-            self.send_response(200); self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f"); self.end_headers()
-            prev = None
             try:
+                m = _re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+                if m:                                        # seeking in the replay video needs byte ranges
+                    a = int(m.group(1)) if m.group(1) else 0
+                    z = min(int(m.group(2)), len(data) - 1) if m.group(2) else len(data) - 1
+                    part = data[a:z + 1]
+                    self.send_response(206); self.send_header("Content-Type", ctype); self._cors()
+                    self.send_header("Content-Range", f"bytes {a}-{z}/{len(data)}"); self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(len(part))); self.end_headers(); self.wfile.write(part)
+                    return
+                self.send_response(200); self.send_header("Content-Type", ctype); self._cors(); self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+            except _CLIENT_GONE:
+                return
+        elif self.path.split("?")[0] == "/stream":
+            try:
+                self.send_response(200); self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f"); self.end_headers()
+                prev = None
                 while True:
                     fr = video.frame
                     if fr is not None and fr is not prev:
@@ -1635,7 +1814,7 @@ class H(BaseHTTPRequestHandler):
                             b = buf.tobytes()
                             self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b + b"\r\n")
                     time.sleep(0.04)
-            except (BrokenPipeError, ConnectionError, OSError):
+            except (_CLIENT_GONE, ConnectionError, OSError):
                 pass
         elif self.path == "/calibration":
             self._send(200, json.dumps(calibration_public_state(), ensure_ascii=False).encode("utf-8"))
@@ -1680,8 +1859,12 @@ class H(BaseHTTPRequestHandler):
             log(f"מקש מהדף: {d.get('k')} (מ-{self.client_address[0]}, דפדפן: {self.headers.get('User-Agent', '')[:40]})")
             if d.get("k") == "stop":
                 keys.q.append(b" ")
-                if not S["running"]:
-                    drone.emergency()                    # also works with no program running
+                # Cut motors immediately — do not wait for the control loop.
+                # (Land-hold reasserts LAND each tick unless it sees land_hold cleared.)
+                try:
+                    drone.emergency()
+                except Exception:
+                    pass
                 log("נלחץ: כבה מנועים")
             else:
                 keys.q.append(b"l"); log("נלחץ: עצור (נחיתה וסיום הריצה)")
@@ -1818,5 +2001,17 @@ if __name__ == "__main__":
     for target in (watch, telemetry, refresh_commits):
         threading.Thread(target=target, daemon=True).start()
     start_relay()
-    print(f"flight console: http://localhost:{PORT}  takeoff_thr={S['takeoff_thr']}")
-    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    from image_preprocess import Preprocess
+    S["preprocess"] = Preprocess.from_drone_config().key
+    print(
+        f"flight console: http://localhost:{PORT}  takeoff_thr={S['takeoff_thr']}  "
+        f"preprocess={S['preprocess']}"
+    )
+    class _ConsoleServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            err = sys.exc_info()[1]
+            if isinstance(err, _CLIENT_GONE):
+                return  # client went away mid-response — ignore
+            super().handle_error(request, client_address)
+
+    _ConsoleServer(("127.0.0.1", PORT), H).serve_forever()

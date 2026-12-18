@@ -75,8 +75,16 @@ class MockDrone:
 
     def emergency(self):
         self.emergencies += 1
+        self.land_hold = False
         with self.lock:
             self.sticks.update(thr=0)
+
+    def hold_land(self):
+        self.land_holds = getattr(self, "land_holds", 0) + 1
+        self.land_hold = True
+        with self.lock:
+            self.active = True
+            self.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
 
     def note_stick_request(self):
         # Must not acquire drone.lock — callers often hold it (non-reentrant).
@@ -132,46 +140,67 @@ def run_flight(video, drone, secs=3.0, fly=True, msvcrt=None, persist_trim=False
         if on_safety:
             on_safety(kind)
 
-    reason, out_dir = run_control_loop(
-        drone=drone,
-        video=video,
-        secs=secs,
-        ctrl=make_ctrl(),
-        matcher_path=MATCHER,
-        msvcrt=msvcrt,
-        fly=fly,
-        persist_trim=persist_trim,
-        out=out,
-        note=lambda m: None,
-        save_reference_frame=lambda fr, o: None,
-        push_flight_artifacts_to_git=_git,
-        arm_motors=wall_hover.arm_motors,  # real symbol (unused by loop; schedule in core)
-        save_trim=lambda *a, **k: None,
-        fence=wall_hover.fence,
-        CLIMB_THR=wall_hover.CLIMB_THR,
-        CLIMB_GIVE_UP=8.0,
-        Y_CLIMB_PX=wall_hover.Y_CLIMB_PX,
-        LIFT_PX=wall_hover.LIFT_PX,
-        STOP_CLIMB_AFTER_S=0.2,
-        STOP_CLIMB_THR=wall_hover.STOP_CLIMB_THR,
-        FLOAT_THR=wall_hover.FLOAT_THR,
-        VY_LOCK_THRESH_PX_S=wall_hover.VY_LOCK_THRESH_PX_S,
-        VY_LOCK_STREAK=wall_hover.VY_LOCK_STREAK,
-        ALT_LOCK_GIVE_UP_S=3.0,
-        CLOSE_START=wall_hover.CLOSE_START,
-        CLOSE_STEP=wall_hover.CLOSE_STEP,
-        CLOSE_STEP_S=wall_hover.CLOSE_STEP_S,
-        CLOSE_MAX_EXTRA=wall_hover.CLOSE_MAX_EXTRA,
-        CLOSE_SETTLE_DS=wall_hover.CLOSE_SETTLE_DS,
-        CLOSE_VS_RELIEF=wall_hover.CLOSE_VS_RELIEF,
-        TAKEOFF_ROLL_GAIN=wall_hover.TAKEOFF_ROLL_GAIN,
-        TAKEOFF_PITCH_GAIN=wall_hover.TAKEOFF_PITCH_GAIN,
-        TAKEOFF_ROLL_LIMIT=wall_hover.TAKEOFF_ROLL_LIMIT,
-        CLOSE_ROLL_LIMIT=wall_hover.CLOSE_ROLL_LIMIT,
-        TAKEOFF_CLOSE_STEP=wall_hover.TAKEOFF_CLOSE_STEP,
-        DEBUG_ROLL_ZERO=True,
-        on_safety_action=_safety,
-    )
+    if not hasattr(drone, "stop"):
+        drone.stop = threading.Event()
+
+    box = {}
+
+    def _runner():
+        box["ret"] = run_control_loop(
+            drone=drone,
+            video=video,
+            secs=secs,
+            ctrl=make_ctrl(),
+            matcher_path=MATCHER,
+            msvcrt=msvcrt,
+            fly=fly,
+            persist_trim=persist_trim,
+            out=out,
+            note=lambda m: None,
+            save_reference_frame=lambda fr, o: None,
+            push_flight_artifacts_to_git=_git,
+            arm_motors=wall_hover.arm_motors,  # real symbol (unused by loop; schedule in core)
+            save_trim=lambda *a, **k: None,
+            fence=wall_hover.fence,
+            CLIMB_THR=wall_hover.CLIMB_THR,
+            CLIMB_GIVE_UP=8.0,
+            Y_CLIMB_PX=wall_hover.Y_CLIMB_PX,
+            LIFT_PX=wall_hover.LIFT_PX,
+            STOP_CLIMB_AFTER_S=0.2,
+            STOP_CLIMB_THR=wall_hover.STOP_CLIMB_THR,
+            FLOAT_THR=wall_hover.FLOAT_THR,
+            VY_LOCK_THRESH_PX_S=wall_hover.VY_LOCK_THRESH_PX_S,
+            VY_LOCK_STREAK=wall_hover.VY_LOCK_STREAK,
+            ALT_LOCK_GIVE_UP_S=3.0,
+            CLOSE_START=wall_hover.CLOSE_START,
+            CLOSE_STEP=wall_hover.CLOSE_STEP,
+            CLOSE_STEP_S=wall_hover.CLOSE_STEP_S,
+            CLOSE_MAX_EXTRA=wall_hover.CLOSE_MAX_EXTRA,
+            CLOSE_SETTLE_DS=wall_hover.CLOSE_SETTLE_DS,
+            CLOSE_VS_RELIEF=wall_hover.CLOSE_VS_RELIEF,
+            TAKEOFF_ROLL_GAIN=wall_hover.TAKEOFF_ROLL_GAIN,
+            TAKEOFF_PITCH_GAIN=wall_hover.TAKEOFF_PITCH_GAIN,
+            TAKEOFF_ROLL_LIMIT=wall_hover.TAKEOFF_ROLL_LIMIT,
+            CLOSE_ROLL_LIMIT=wall_hover.CLOSE_ROLL_LIMIT,
+            TAKEOFF_CLOSE_STEP=wall_hover.TAKEOFF_CLOSE_STEP,
+            DEBUG_ROLL_ZERO=True,
+            on_safety_action=_safety,
+        )
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    deadline = time.monotonic() + 25.0
+    while th.is_alive() and time.monotonic() < deadline:
+        # LAND holds the loop open. Stop only the test thread after a few repeats.
+        if any(k == "land_hold" for _, k in safety_calls) and getattr(drone, "land_holds", 0) >= 2:
+            time.sleep(0.05)
+            drone.stop.set()
+            break
+        time.sleep(0.01)
+    if th.is_alive():
+        drone.stop.set()
+    th.join(timeout=5.0)
+    reason, out_dir = box["ret"]
     meta = getattr(run_control_loop, "last_meta", {})
     return reason, out_dir, meta, safety_calls, git_calls
 
@@ -760,6 +789,85 @@ def _invalid_snap(t, mid):
     )
 
 
+def _local_snap(x, y, s, t, mid, state=TrackingState.DEGRADED):
+    m = Measurement(
+        valid=True,
+        x=float(x),
+        y=float(y),
+        s=float(s),
+        n=12,
+        capture_t=float(t),
+        conf_track=1.0,
+        conf_s=0.0,
+        absolute_to_origin=False,
+        pose_mode=PoseMode.LOCAL,
+        measurement_id=int(mid),
+        tracking_state=state,
+        match_method="joint_gradient_scale",
+        local_reference_id=167,
+        reason="local_tracking",
+    )
+    return TrackerSnapshot(
+        state=state,
+        measurement=m,
+        last_valid=m,
+        consecutive_failures=0,
+        time_since_last_valid=0.0,
+        soft_rekeys=0,
+        hard_resets=0,
+        recovered_matches=0,
+        origin_ok=False,
+    )
+
+
+class TestLocalMeasurementHold(unittest.TestCase):
+    """LOCAL results must persist across control ticks without a new vision snap."""
+
+    def _enter_local(self, core, t0=1.0):
+        st = core.state
+        st.origin_locked = st.armed = st.post_arm_ok = True
+        st.phase = Phase.HOLD
+        st.alt_locked = False
+        st.ignore_y = True
+        st.lifted = st.stopping = True
+        st.hover_thr = 10
+        st.min_usable_capture_t = -1.0
+        snap = _local_snap(-1.5, 9.9, 1.0, t0, mid=74)
+        d = core.tick(t0, ExternalEvents(new_snap=snap, latest_snap=snap, worker_ok=True))
+        self.assertTrue(st.local_tracking_active)
+        self.assertTrue(st.cmd_fresh)
+        self.assertTrue(d.m_ok)
+        self.assertEqual(st.active_control_source, "LOCAL")
+        return snap
+
+    def test_fresh_local_held_between_vision_frames(self):
+        core = FlightCore(make_ctrl(), FlightConfig(want_fly=True, stale_ms=250.0))
+        core.begin(0.0)
+        snap = self._enter_local(core, t0=1.0)
+        # Next control ticks: no new_snap, same latest LOCAL measurement (~40–80 ms old).
+        for i in range(1, 5):
+            now = 1.0 + i * CONTROL_PERIOD_S
+            d = core.tick(
+                now, ExternalEvents(new_snap=None, latest_snap=snap, worker_ok=True)
+            )
+            self.assertTrue(core.state.cmd_fresh, f"tick {i}")
+            self.assertTrue(d.m_ok, f"tick {i}")
+            self.assertEqual(core.state.active_control_source, "LOCAL")
+            self.assertEqual(core.state.attitude_suppress_reason, "")
+            self.assertEqual(d.meas_kind, MeasEventKind.STALE)  # absolute classifier
+
+    def test_newer_failed_local_clears_hold(self):
+        core = FlightCore(make_ctrl(), FlightConfig(want_fly=True, stale_ms=250.0))
+        core.begin(0.0)
+        self._enter_local(core, t0=1.0)
+        fail = _invalid_snap(1.05, mid=75)
+        d = core.tick(1.05, ExternalEvents(new_snap=fail, latest_snap=fail, worker_ok=True))
+        self.assertFalse(d.m_ok)
+        self.assertFalse(core.state.cmd_fresh)
+        self.assertEqual(core.state.active_control_source, "NONE")
+        self.assertEqual(core.state.attitude_suppress_reason, "no_usable_absolute_or_relative")
+
+
 class TestP01CloseExtraIdempotent(unittest.TestCase):
     def test_close_extra_does_not_accumulate_on_empty_ticks(self):
         ctrl = make_ctrl()
@@ -834,10 +942,12 @@ class TestP03FalseLiftoff(unittest.TestCase):
         st.min_usable_capture_t = -1.0
         return core
 
-    def test_single_11px_blip_does_not_liftoff_or_hover(self):
+    def test_single_11px_blip_starts_irreversible_climb_then_assumes_liftoff(self):
+        from wall_hover_core import STOP_CLIMB_ENABLE_Y_S
+
         core = self._armed_takeoff_core()
         core.state.last_usable_capture_t = 0.0
-        # stationary, then one 11px blip, then zeros (resets climb candidate)
+        # climb_t is irreversible; STOP_CLIMB + ENABLE_Y_S assumes liftoff even if y returns to 0.
         seq = [(0.0, 0.0)] + [(0.05, 11.0)] + [(0.05 + 0.05 * i, 0.0) for i in range(1, 40)]
         saw_climb = False
         for mid, (t, y) in enumerate(seq, start=1):
@@ -846,31 +956,35 @@ class TestP03FalseLiftoff(unittest.TestCase):
             if core.state.climb_t is not None:
                 saw_climb = True
         self.assertTrue(saw_climb)
-        self.assertIsNone(core.state.climb_t)  # return to baseline clears candidate
-        self.assertFalse(core.state.lifted)
-        self.assertFalse(core.state.alt_locked)
-        self.assertFalse(core.state.confirmed_hover)
+        self.assertIsNotNone(core.state.climb_t)
+        self.assertTrue(core.state.lifted)
+        self.assertFalse(core.state.ignore_y)
+        self.assertGreaterEqual(
+            float(core.state.lift_t or 0.0) + 1e-6,
+            float(core.state.stop_climb_enter_t or 0.0) + float(STOP_CLIMB_ENABLE_Y_S),
+        )
 
-    def test_timer_alone_does_not_set_lifted(self):
+    def test_timer_alone_before_enable_y_does_not_set_lifted(self):
         core = self._armed_takeoff_core()
         cfg = core.cfg
-        # climb indication then stay below LIFT_PX forever
+        # climb indication then stay below LIFT_PX; still before STOP_CLIMB_ENABLE_Y_S
         t = 0.0
         mid = 1
         s = _abs_snap(0, 11.0, 1.0, t, mid)
         core.tick(t, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True))
         self.assertIsNotNone(core.state.climb_t)
-        # past stop_climb_after_s with y=11 < LIFT_PX=20
+        # past stop_climb_after_s but only 0.1s into STOP_CLIMB (< ENABLE_Y_S)
         t = core.state.climb_t + cfg.stop_climb_after_s + 0.1
         mid += 1
         s = _abs_snap(0, 11.0, 1.0, t, mid)
         core.tick(t, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True))
         self.assertFalse(core.state.lifted)
+        self.assertTrue(core.state.ignore_y)
 
 
 class TestP04ArmingWatchdogInvalid(unittest.TestCase):
     def test_continuous_invalid_during_arming_trips_watchdog(self):
-        core = FlightCore(make_ctrl(), FlightConfig(want_fly=True))
+        core = FlightCore(make_ctrl(), FlightConfig(want_fly=True, absolute_watchdog=True))
         core.begin(0.0)
         st = core.state
         st.origin_locked = True
@@ -1063,24 +1177,37 @@ class TestP01SustainedLiftoff(unittest.TestCase):
             )
         return core
 
-    def test_single_frame_disturbances_never_liftoff(self):
-        for amp in (11, 19, 20, 21, 35, 50, 100, -11, -19, -20, -35, -50, -100):
+    def test_sub_climb_blips_never_start_climb(self):
+        """Noise below y_climb_px must not start the climb / STOP_CLIMB sequence."""
+        for amp in (1, 5, 9, -1, -5, -9):
             with self.subTest(amp=amp):
                 ys = [0.0, float(amp)] + [0.0] * 40
                 core = self._run_y_seq(ys)
+                self.assertIsNone(core.state.climb_t, f"amp={amp} climb_t")
                 self.assertFalse(core.state.lifted, f"amp={amp} lifted")
                 self.assertFalse(core.state.alt_locked)
                 self.assertFalse(core.state.confirmed_hover)
 
-    def test_two_frame_transient(self):
-        ys = [0.0, 35.0, 35.0] + [0.0] * 40
-        core = self._run_y_seq(ys)
-        self.assertFalse(core.state.lifted)
+    def test_climb_cue_assumes_liftoff_after_stop_climb_enable_y(self):
+        """A climb cue that reaches STOP_CLIMB assumes liftoff after STOP_CLIMB_ENABLE_Y_S."""
+        from wall_hover_core import STOP_CLIMB_ENABLE_Y_S
 
-    def test_alternating_signs(self):
+        ys = [0.0, 25.0] + [0.0] * 40
+        core = self._run_y_seq(ys)
+        self.assertIsNotNone(core.state.climb_t)
+        self.assertTrue(core.state.lifted)
+        self.assertFalse(core.state.ignore_y)
+        self.assertGreaterEqual(
+            float(core.state.t_lift_evidence or 0.0),
+            float(core.cfg.stop_climb_after_s) + float(STOP_CLIMB_ENABLE_Y_S) - 0.15,
+        )
+
+    def test_alternating_signs_still_assumes_liftoff_once_stop_climb_settles(self):
         ys = [0.0] + [35.0 if i % 2 == 0 else -35.0 for i in range(30)]
         core = self._run_y_seq(ys)
-        self.assertFalse(core.state.lifted)
+        # Sign flips revoke LIFT_PX streak credit, but STOP_CLIMB settle still assumes liftoff.
+        self.assertTrue(core.state.lifted)
+        self.assertFalse(core.state.ignore_y)
 
     def test_sustained_displacement_confirms_liftoff(self):
         ys = [0.0] + [25.0] * 20
@@ -1088,7 +1215,8 @@ class TestP01SustainedLiftoff(unittest.TestCase):
         self.assertTrue(core.state.lifted)
         self.assertIsNotNone(core.state.t_lift_evidence)
 
-    def test_disturbance_then_tracking_loss(self):
+    def test_disturbance_then_tracking_loss_still_assumes_liftoff_after_stop_climb(self):
+        """Climb cue is enough; later invalid frames do not block STOP_CLIMB enable-y."""
         core = self._core()
         t = 0.0
         s = _abs_snap(0, 35.0, 1.0, t, 1)
@@ -1097,7 +1225,8 @@ class TestP01SustainedLiftoff(unittest.TestCase):
             t = (i - 1) * 0.05
             inv = _invalid_snap(t, i)
             core.tick(t, ExternalEvents(new_snap=inv, latest_snap=inv, worker_ok=True, new_frame=True, frame_capture_t=t))
-        self.assertFalse(core.state.lifted)
+        self.assertTrue(core.state.lifted)
+        self.assertFalse(core.state.ignore_y)
 
 
 class TestP02HoverDegradedRevoke(unittest.TestCase):
@@ -1178,7 +1307,15 @@ class TestP11CaptureWatchdog(unittest.TestCase):
     def test_latency_extends_consumption_but_not_capture_watchdog(self):
         for latency_ms in (0, 20, 100, 200, 249, 250, 300):
             with self.subTest(latency_ms=latency_ms):
-                core = FlightCore(make_ctrl(), FlightConfig(want_fly=True, track_lost_s=1.0, stale_ms=1000.0))
+                core = FlightCore(
+                    make_ctrl(),
+                    FlightConfig(
+                        want_fly=True,
+                        track_lost_s=1.0,
+                        stale_ms=1000.0,
+                        absolute_watchdog=True,
+                    ),
+                )
                 core.begin(0.0)
                 st = core.state
                 st.origin_locked = st.armed = st.post_arm_ok = True
@@ -1199,9 +1336,11 @@ class TestP11CaptureWatchdog(unittest.TestCase):
                 for i in range(1, 80):
                     now = consume + i * CONTROL_PERIOD_S
                     d = core.tick(now, ExternalEvents(new_snap=None, latest_snap=s, worker_ok=True))
-                    if d.reason:
+                    # Capture-age watchdog still trips on schedule; it no longer auto-lands.
+                    if core._watchdog_expired(core.state, now):
                         expired = True
                         expire_now = now
+                        self.assertFalse(d.reason)
                         break
                 self.assertTrue(expired)
                 self.assertIsNotNone(expire_now)
@@ -1273,7 +1412,7 @@ class TestP16DeterministicReplayRepeat(unittest.TestCase):
 
 
 class TestUnconfirmedTakeoffAbort(unittest.TestCase):
-    def test_abort_before_full_watchdog_when_tracking_lost(self):
+    def test_unreliable_vision_starts_climb_instead_of_abort(self):
         core = FlightCore(
             make_ctrl(),
             FlightConfig(want_fly=True, unconfirmed_takeoff_abort_s=0.35, track_lost_s=1.0),
@@ -1286,10 +1425,10 @@ class TestUnconfirmedTakeoffAbort(unittest.TestCase):
         st.min_usable_capture_t = -1.0
         st.last_usable_capture_t = 0.0
         st.last_frame_mono = 0.0
-        s = _abs_snap(0, 15, 1.0, 0.0, 1)
+        s = _abs_snap(0, 0, 1.0, 0.0, 1)
         core.tick(0.0, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True, new_frame=True, frame_capture_t=0.0))
-        self.assertFalse(core.state.lifted)
-        aborted = False
+        self.assertFalse(core.state.initial_climb_started)
+        advanced = False
         for i in range(1, 40):
             t = i * CONTROL_PERIOD_S
             inv = _invalid_snap(t, i + 1)
@@ -1297,13 +1436,15 @@ class TestUnconfirmedTakeoffAbort(unittest.TestCase):
                 t,
                 ExternalEvents(new_snap=inv, latest_snap=inv, worker_ok=True, new_frame=True, frame_capture_t=t),
             )
-            if d.reason:
-                aborted = True
-                self.assertIn("unconfirmed takeoff abort", d.reason)
+            self.assertIsNone(d.reason)
+            if core.state.initial_climb_started:
+                advanced = True
                 self.assertLess(t, 1.0)
-                self.assertIsNotNone(core.state.t_safe_abort)
+                self.assertGreaterEqual(t, 0.35)
+                self.assertEqual(core.state.phase, Phase.COAST_CLIMB)
+                self.assertTrue(any(e["event"] == "vision_takeoff" for e in core.state.flight_events))
                 break
-        self.assertTrue(aborted)
+        self.assertTrue(advanced)
 
     def test_relative_does_not_clear_degrade_timer(self):
         core = FlightCore(make_ctrl(), FlightConfig(want_fly=True, unconfirmed_takeoff_abort_s=0.35))

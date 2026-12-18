@@ -37,6 +37,7 @@ import math
 import os
 import sys
 import time
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -59,28 +60,30 @@ class WallHoverControl:
 
     def __init__(
         self,
-        kp=0.25,
-        kv=0.12,
+        kp=0.21,  # 0.8× prior 0.2625 (roll −20%)
+        kv=0.1008,  # 0.8× prior 0.126 (roll −20%)
         kp_y=0.5,
         kv_y=0.2,
-        ks=240.0,  # stronger scale → pitch (was 160; 171714 still closed in)
-        kvs=14.0,  # stronger scale-rate damping (was 8)
+        ks=322.56,  # 0.7× prior 460.8 (pitch −30%)
+        kvs=18.816,  # 0.7× prior 26.88 (pitch −30%)
         ki=0.08,
         dead_px=3.0,
         dead_s=0.01,  # react once |s-1| > 1% (was 2%)
-        limit=30,
+        limit=31,  # half of 63
+        pitch_limit=72,  # 0.8× prior 90
         thr_limit=40,
         trim_limit=30,
         pitch_bias=0.0,  # diagnostic y-abort: no constant lean
         trim=(0.0, 0.0, 0.0),
-        roll_limit_max=70,
-        roll_push_rate=35.0,
+        roll_limit_max=44,  # half of 89
+        roll_push_rate=29.4,  # 0.8× prior 36.75 (roll −20%)
         roll_push_decay=50.0,
-        # Attitude-over-altitude: when roll/pitch demand is high, suppress altitude
-        # thr cuts and add thr so motors keep authority for lateral/pitch correction.
+        # Attitude-over-altitude: when roll/pitch demand is high, add thr so motors
+        # keep authority for lateral/pitch correction. Altitude thr-cuts are always
+        # allowed when the PD wants to lower (no alternate allow/block).
         att_priority_start=0.25,
         att_priority_full=0.80,
-        att_thr_boost=18.0,
+        att_thr_boost=9.0,
         # Short-horizon scale prediction for earlier pitch-back when closing (vs > 0).
         scale_pred_horizon_s=0.25,
         scale_pred_min_vs=0.08,
@@ -91,6 +94,7 @@ class WallHoverControl:
         self.ki = ki
         self.dead_px, self.dead_s = dead_px, dead_s
         self.limit, self.thr_limit = limit, thr_limit
+        self.pitch_limit = int(pitch_limit)
         self.trim_limit = trim_limit
         self.pitch_bias = float(pitch_bias)
         self.roll_limit_max = float(roll_limit_max)
@@ -121,11 +125,12 @@ class WallHoverControl:
         self.vel[:] = 0
         self.roll_push = 0.0
 
-    def step(self, x, y, s, dt, learn_trim=True, scale_weight=1.0):
+    def step(self, x, y, s, dt, learn_trim=True, scale_weight=1.0, frame_id=None):
         """-> (roll, pitch, thr) stick offsets from 128, and a measurement dict.
 
         learn_trim: False on invalid/unconfirmed measurements (do not write trim).
         scale_weight: 0..1 monocular scale confidence — reduces pitch from s when low.
+        frame_id: optional camera/measurement frame id.
         """
         cur = np.array([float(x), float(y), float(s)], dtype=float)
         if self.prev is not None and dt > 0.02:
@@ -156,7 +161,7 @@ class WallHoverControl:
         if dt > 0:
             if learn_trim:
                 # Integrate residual image velocity into trim (same idea as vision_hold).
-                self.trim += self.ki * np.array([vx, -20.0 * vs, -vy]) * dt
+                self.trim += self.ki * np.array([vx, -16.0 * vs, -vy]) * dt  # 0.8× prior -20 pitch trim
                 self.trim = np.clip(self.trim, -self.trim_limit, self.trim_limit)
 
             # Lateral slide still getting worse -> ramp extra restoring roll until vx flips.
@@ -177,14 +182,15 @@ class WallHoverControl:
         roll = clamp(raw_roll, roll_lim)
         pitch = clamp(
             self.pitch_bias - (pitch_from_s + pitch_from_vs) + self.trim[1],
-            max(self.limit, 90),
+            self.pitch_limit,
         )
         # Altitude thr PD only (no attitude boost here).
-        thr_alt = float(-(self.kp_y * ey + self.kv_y * vy) + self.trim[2])
+        thr_alt_raw = float(-(self.kp_y * ey + self.kv_y * vy) + self.trim[2])
+        thr_alt = thr_alt_raw
 
         # Attitude demand → separate thr compensation (applied by FlightCore in COAST/STOP/HOLD).
         roll_dem = abs(roll) / max(roll_lim, 1.0)
-        pitch_dem = abs(pitch - self.pitch_bias) / max(float(self.limit), 1.0)
+        pitch_dem = abs(pitch - self.pitch_bias) / max(float(self.pitch_limit), 1.0)
         att_demand = max(roll_dem, pitch_dem)
         lo, hi = self.att_priority_start, self.att_priority_full
         if att_demand <= lo or hi <= lo:
@@ -193,8 +199,10 @@ class WallHoverControl:
             att_yield = 1.0
         else:
             att_yield = (att_demand - lo) / (hi - lo)
-        if thr_alt < 0.0 and att_yield > 0.0:
-            thr_alt *= 1.0 - att_yield  # cancel altitude thr-cut as att demand rises
+        # When PD wants to lower altitude, always allow the full thr-cut (even under
+        # attitude demand). thr_att still boosts motors for roll/pitch authority.
+        alt_cut_eligible = bool(thr_alt_raw < 0.0 and att_yield > 0.0)
+        alt_cut_allow = bool(alt_cut_eligible)
         thr_att = float(self.att_thr_boost * att_yield)  # >= 0; never restores climb_thr
         thr = clamp(thr_alt + thr_att, self.thr_limit)
         return (roll, pitch, thr), dict(
@@ -212,9 +220,12 @@ class WallHoverControl:
             pitch=pitch,
             thr=thr,
             thr_alt=float(thr_alt),
+            thr_alt_raw=float(thr_alt_raw),
             thr_att=float(thr_att),
             att_demand=float(att_demand),
             att_yield=float(att_yield),
+            alt_cut_eligible=1.0 if alt_cut_eligible else 0.0,
+            alt_cut_allow=1.0 if alt_cut_allow else 0.0,
             s_pred=float(s_pred),
             pitch_from_s=float(pitch_from_s),
             pitch_from_vs=float(pitch_from_vs),
@@ -456,22 +467,22 @@ def fence(m, min_ok):
 
 # Armed: hardcode thr until picture-y moves, brief stop cut, then float for wall pitch.
 # Altitude (y) stays ignored until climb is stopped AND |vy| is nearly calm, then re-lock.
-CLIMB_THR = 112.0  # hold this until y moves (positive = above stick center)
+CLIMB_THR = 52.0  # hold this until y moves (= TAKEOFF_THR 180 − 128)
 CLIMB_GIVE_UP = 25.0  # abort if no picture-y in this many seconds
 Y_CLIMB_PX = 10  # |picture-y| vs t0/live this far => climb started (sign can flip)
 LIFT_PX = 20  # stronger |y| move => definitely left the floor
 STOP_CLIMB_AFTER_S = 0.5  # how long to hold the thr cut after y-change
 STOP_CLIMB_THR = -20  # brief cut only — kill rise; -40 was too hard (far drift + rekeys in cut)
-FLOAT_THR = 10  # after cut: enough gas for +pitch to push toward wall without full climb
+FLOAT_THR = 12  # after cut / hover: hold altitude while pitching/rolling
 VY_LOCK_THRESH_PX_S = 12.0  # |vy_ema| must stay at/below this to enable y
 VY_LOCK_STREAK = 4  # consecutive calm samples before altitude re-lock (~0.3–0.5 s)
 ALT_LOCK_GIVE_UP_S = 8.0  # after stop-climb, abort if never calm enough to lock y
 # Closing on the wall (s grows): escalate pitch-back until scale really moves away
 # (same idea as thr until y moves / roll_push until vx flips) — not a soft time cap only.
 CLOSE_START = 1.05  # begin push-back once picture is ~5% larger than ref
-CLOSE_STEP = 4  # extra pitch-back units per step (negative pitch = lean back)
+CLOSE_STEP = 10  # 0.8× prior 12 (was 4 before 3x)
 CLOSE_STEP_S = 0.12
-CLOSE_MAX_EXTRA = 85  # cap on top of PD pitch when closing
+CLOSE_MAX_EXTRA = 204  # 0.8× prior 255 (was 85 before 3x)
 CLOSE_SETTLE_DS = 0.04  # s must fall this far from peak = real push-back working
 CLOSE_VS_RELIEF = -0.08  # or scale rate clearly shrinking
 # Velocity-aware release of close_extra once approach reverses (stick units / s).
@@ -483,10 +494,10 @@ CLOSE_RESUME_VS = 0.05  # hysteresis before re-escalating after relief
 # During takeoff (ignore_y): keep pitch aggressive; do NOT slam roll (100428: roll +70
 # with x→+54 while pitch already −90 and thr low — sideways thrash into the wall).
 TAKEOFF_ROLL_GAIN = 1.0  # was 2.0 — lateral 2× was overpowering
-TAKEOFF_PITCH_GAIN = 2.0  # multiply PD pitch correction beyond pitch_bias (s channel)
-TAKEOFF_ROLL_LIMIT = 35  # was 70
-CLOSE_ROLL_LIMIT = 12  # while closing hard: almost no roll — pitch owns the wall fight
-TAKEOFF_CLOSE_STEP = 8  # faster pitch-back steps while still ignoring y
+TAKEOFF_PITCH_GAIN = 1.6  # 0.8× prior 2.0 (s-channel PD pitch)
+TAKEOFF_ROLL_LIMIT = 74  # 3x then −30% (35→105→74)
+CLOSE_ROLL_LIMIT = 25  # 3x then −30% (12→36→25)
+TAKEOFF_CLOSE_STEP = 19  # 0.8× prior 24 (was 8 before 3x)
 DEBUG_ROLL_ZERO = False  # debug: set True to force roll stick to 0 always
 
 
@@ -815,7 +826,10 @@ def main():
         if reason == "stop" or "stop" in str(reason):
             flown = False
     finally:
-        if flown and getattr(drone, "motors_cut_t", 0.0) >= t_flight:
+        if flown and (
+            getattr(drone, "land_hold", False)
+            or getattr(drone, "motors_cut_t", 0.0) >= t_flight
+        ):
             flown = False
         if flown:
             with drone.lock:

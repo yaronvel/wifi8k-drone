@@ -17,7 +17,6 @@ from typing import Any, Callable, Optional, Tuple
 import cv2
 
 from wall_hover_core import (
-    is_abort_reason,
     ARM_TOTAL_S,
     CONTROL_PERIOD_S,
     ExternalEvents,
@@ -101,6 +100,15 @@ def ensure_camera_decoder_interface(video, note_fn) -> Tuple[Any, dict]:
         note_fn(
             f"camera_interface=DECODER_SNAPSHOT class={info['video_class']} "
             f"file={info['video_module_file']}"
+        )
+        return video, info
+    # Only a live driver instance may be recreated. A test double stays on .frame.
+    import ufo_fly
+
+    if not isinstance(video, ufo_fly.Video):
+        note_fn(
+            f"camera_interface=LEGACY_FALLBACK class={info['video_class']} "
+            f"(decoder timestamps unavailable)"
         )
         return video, info
     # Stale console: reload ufo_fly from disk, then recreate Video only.
@@ -306,7 +314,7 @@ def run_control_loop(
     log = csv.writer(log_fp)
     log.writerow(
         (
-            "t phase ok x y s n rekeys "
+            "t phase ok x y s conf_s conf_x conf_y conf_track n rekeys "
             "vx vy vs ignore_y armed hover_thr close_extra "
             "roll pitch thr trim_r trim_p trim_t roll_push "
             "frame_id measurement_id frame_capture_time "
@@ -323,9 +331,11 @@ def run_control_loop(
             "y_lock_timeout_source y_lock_timeout_meas_age_ms y_lock_timeout_frame_id "
             "roll_limit_mode roll_limit_value roll_saturated roll_before_limit "
             "initial_climb_started liftoff_confirmed "
-            "thr_phase_base thr_alt thr_att thr_final "
+            "thr_phase_base thr_alt thr_alt_raw thr_att "
+            "alt_cut_eligible alt_cut_allow thr_final "
             "vs_filt s_pred pitch_from_s pitch_from_vs "
             "relative_damping_active attitude_suppress_reason "
+            "sticks_hold_active sticks_hold_reason "
             "close_relieved close_release_rate close_release_reason "
             "close_extra_before_release pitch_before_close_extra pitch_after_close_extra "
             "local_reference_id local_reference_active local_reference_age_ms "
@@ -381,6 +391,8 @@ def run_control_loop(
             "local_replacement_linked_to_previous local_replacement_validation_streak "
             "local_replacement_block_reason local_reset_cooldown_remaining_ms "
             "absolute_watchdog_remaining_ms "
+            "archived_ref_count rematch_ref_id rematch_dx rematch_dy rematch_s_edge "
+            "carry_seed_active "
             "camera_frame_id camera_capture_timestamp camera_buffer_size "
             "camera_frames_received camera_frames_processed camera_frames_skipped "
             "vision_queue_age_ms vision_total_age_ms vision_deadline_exceeded "
@@ -404,7 +416,73 @@ def run_control_loop(
             "camera_decode_timestamp camera_interframe_ms camera_read_duration_ms "
             "camera_publish_age_ms camera_fps_rolling camera_frames_decoded "
             "camera_frames_consumed camera_frames_overwritten camera_frames_skipped "
-            "vision_input_age_ms camera_interface_mode camera_interface_error_count"
+            "vision_input_age_ms camera_interface_mode camera_interface_error_count "
+            "preprocess track_class n_detected reference_age_ms "
+            "ecc_invoked ecc_initial_warp ecc_phase_dx ecc_phase_dy ecc_phase_response "
+            "ecc_converged ecc_exception ecc_cc ecc_dx ecc_dy ecc_scale ecc_cells "
+            "ecc_eligible_cells ecc_supporting_cells ecc_required_cells ecc_support_ratio "
+            "ecc_flat_cells ecc_oob_cells ecc_disagreeing_cells "
+            "ecc_supporting_rows ecc_supporting_columns "
+            "ecc_reproj ecc_coverage ecc_overlap_ratio ecc_post_zncc "
+            "ecc_reject_reason ecc_deadline_exceeded ecc_legacy_min_abs_inliers "
+            "match_fail_reason "
+            "reference_sharpness reference_quality_tier "
+            "reference_acceptance_or_rejection_reason "
+            "gradient_candidate_patches gradient_selected_patches "
+            "gradient_reliable_matches gradient_consensus_inliers "
+            "gradient_consensus_ratio gradient_median_similarity "
+            "gradient_median_peak_margin "
+            "gradient_dx gradient_dy gradient_scale gradient_rotation_deg "
+            "gradient_translation_valid gradient_scale_valid gradient_rotation_valid "
+            "gradient_scale_pairwise_median gradient_scale_pairwise_mad "
+            "gradient_spatial_baseline gradient_median_reprojection_error "
+            "gradient_processing_ms gradient_model_type "
+            "gradient_rejection_reason gradient_scale_rejection_reason "
+            "gradient_patch_viz "
+            "joint_candidate_patches joint_selected_patches joint_contributing_patches "
+            "joint_best_score joint_second_best_score joint_peak_margin "
+            "joint_peak_to_sidelobe_ratio "
+            "joint_dx joint_dy joint_scale "
+            "joint_dx_valid joint_dy_valid joint_scale_valid "
+            "joint_dx_confidence joint_dy_confidence joint_scale_confidence "
+            "joint_raw_dx joint_raw_dy joint_raw_scale "
+            "joint_raw_dx_confidence joint_raw_dy_confidence joint_raw_scale_confidence "
+            "joint_margin_x joint_margin_y joint_margin_scale "
+            "joint_competitor_x joint_competitor_y joint_competitor_scale "
+            "joint_overlap joint_boundary_peak "
+            "joint_heatmap_ms joint_search_ms joint_total_ms "
+            "joint_rejection_reason joint_scale_rejection_reason "
+            "joint_dx_rejection_reason joint_dy_rejection_reason "
+            "joint_patch_viz joint_heatmap_b64 joint_scale_profile "
+            "joint_rotation_deg joint_rotation_confidence joint_rotation_valid "
+            "joint_rotation_boundary joint_rotation_profile "
+            "joint_margin_rotation joint_competitor_rotation "
+            "joint_raw_rotation_deg joint_raw_rotation_confidence "
+            "joint_zero_rotation_score joint_zero_rotation_dx joint_zero_rotation_dy "
+            "joint_zero_rotation_scale "
+            "joint_zero_rotation_margin_x joint_zero_rotation_margin_y "
+            "joint_zero_rotation_margin_scale joint_zero_rotation_overlap "
+            "joint_rotation_score_gain joint_rotation_search_ms "
+            "joint_preprocess_ms joint_template_ms joint_aggregate_ms "
+            "joint_confidence_ms "
+            "joint_pred_dx joint_pred_dy "
+            "joint_search_dx_min joint_search_dx_max "
+            "joint_search_dy_min joint_search_dy_max "
+            "joint_translation_boundary "
+            "joint_frame_age_start_ms joint_frame_age_end_ms joint_queue_wait_ms "
+            "edge_normal_invoked edge_normal_scale edge_normal_scale_delta "
+            "edge_normal_scale_sigma edge_normal_scale_valid edge_normal_scale_observable "
+            "edge_normal_direction edge_normal_direction_valid edge_normal_snr "
+            "edge_normal_median_residual edge_normal_n_inliers edge_normal_ms "
+            "edge_normal_rejection_reason edge_normal_spatial_ok edge_normal_used "
+            "scale_source "
+            "ctrl_xy_mode proj_dx proj_conf proj_ms proj_disagree_px proj_ambiguous "
+            "rot_cross_x legacy_dx inc_dx theta_inc_deg theta_ref_deg "
+            "raw_vx filtered_vx velocity_valid velocity_rejection_reason "
+            "reference_discontinuity estimator_switch position_correction capture_dt_ms "
+            "x_evidence_age_ms y_evidence_age_ms scale_evidence_age_ms "
+            "roll_feedback_weight pitch_feedback_weight "
+            "roll_expiration_reason pitch_expiration_reason command_source_per_axis"
         ).split()
     )
 
@@ -432,6 +510,28 @@ def run_control_loop(
     recorder.start()
 
     tracker = ReferenceTracker(matcher_path)
+    prep = tracker.preprocess
+    try:
+        import drone_config as _dc_note
+
+        _xy = str(getattr(_dc_note, "LK_SIM2_XY", "inc_sum") or "inc_sum")
+        _edge = str(getattr(_dc_note, "LK_SIM2_EDGE_NORMAL", "async") or "async")
+        _expire = float(getattr(_dc_note, "VISUAL_CMD_EXPIRE_MS", 350) or 350)
+        _vxj = float(getattr(_dc_note, "VISUAL_VX_JUMP_REJECT_PX", 40) or 40)
+        _edge_age = float(getattr(_dc_note, "LK_SIM2_EDGE_ASYNC_MAX_AGE_MS", 250) or 250)
+    except Exception:
+        _xy, _edge, _expire, _vxj, _edge_age = "inc_sum", "async", 350.0, 40.0, 250.0
+    note(
+        f"preprocess={prep.key} mode={prep.mode} clip={prep.clip:g} tile={prep.tile} "
+        f"photo={getattr(tracker.photo, 'method', 'none')} "
+        f"recovery={getattr(tracker.recovery, 'policy', 'none')} "
+        f"wide={'on' if tracker._wide_match_allowed() else 'off'} "
+        f"deadlines={'off' if tracker.offline_ignore_match_budget else 'on'} "
+        f"visual_estimator={getattr(tracker, 'visual_estimator', 'lk_sim2')} "
+        f"lk_sim2_xy={_xy} lk_sim2_edge={_edge} "
+        f"edge_async_max_age_ms={_edge_age:g} "
+        f"cmd_expire_ms={_expire:g} vx_jump_reject_px={_vxj:g}"
+    )
     vision = VisionWorker(tracker)
     vision.start()
 
@@ -463,7 +563,7 @@ def run_control_loop(
         close_roll_limit=CLOSE_ROLL_LIMIT,
         takeoff_close_step=TAKEOFF_CLOSE_STEP,
         debug_roll_zero=DEBUG_ROLL_ZERO,
-        att_thr_boost_max=float(getattr(ctrl, "att_thr_boost", 18.0)),
+        att_thr_boost_max=float(getattr(ctrl, "att_thr_boost", 9.0)),
         hold_secs=float(secs),
         want_fly=bool(fly),
         persist_trim=bool(persist_trim),
@@ -503,6 +603,7 @@ def run_control_loop(
     }
     safety_initiated = False
     safety_t = None
+    landing_hold = False
     prev_tick = t_start
     next_tick = t_start
     local_ref_save_index = 0
@@ -518,49 +619,124 @@ def run_control_loop(
     max_vision_snapshot_read_ms = 0.0
     max_diagnostic_collection_ms = 0.0
 
+    def _process_stopping() -> bool:
+        evt = getattr(drone, "stop", None)
+        return evt is not None and evt.is_set()
+
+    def _begin_land_hold(decision):
+        """Any land: stay in this loop and repeat LAND. Do not return to the caller."""
+        nonlocal landing_hold, safety_initiated, safety_t
+        if landing_hold:
+            return
+        hold = getattr(drone, "hold_land", None)
+        if fly and callable(hold):
+            hold()
+        elif fly:
+            with drone.lock:
+                drone.active = True
+                drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
+        safety_initiated = True
+        safety_t = mono()
+        landing_hold = True
+        note(
+            f"safety LAND hold at t={safety_t - t_start:.3f}s ({decision.reason}); "
+            f"sending LAND; control loop stays up"
+        )
+        if on_safety_action:
+            try:
+                on_safety_action("land_hold")
+            except Exception as exc:
+                note(f"safety land_hold callback failed: {exc!r}")
+
     def _initiate_safety(decision):
         nonlocal safety_initiated, safety_t
         if safety_initiated:
             return
-        abort = decision.safety == SafetyAction.LAND and is_abort_reason(decision.reason)
-        if decision.safety == SafetyAction.EMERGENCY or abort:
+        if decision.safety == SafetyAction.LAND:
+            _begin_land_hold(decision)
+            return
+        if decision.safety == SafetyAction.EMERGENCY:
             if fly:
                 drone.emergency()
             safety_initiated = True
             safety_t = mono()
-            kind = "ABORT motors cut" if abort else "EMERGENCY"
-            note(f"safety {kind} at t={safety_t - t_start:.3f}s ({decision.reason})")
+            note(f"safety EMERGENCY at t={safety_t - t_start:.3f}s ({decision.reason})")
             if on_safety_action:
                 on_safety_action("emergency")
-        elif decision.safety == SafetyAction.LAND:
-            safety_t = mono()
-            if on_safety_action:
-                safety_initiated = True
-                note(f"safety LAND protocol invoked at t={safety_t - t_start:.3f}s ({decision.reason})")
-                on_safety_action("land")
-            else:
-                # Decision recorded; actual land protocol is the caller's (main/console).
-                # Do not claim landing was initiated — only neutralize sticks pending caller.
-                with drone.lock:
-                    drone.sticks.update(roll=128, pitch=128, thr=128, yaw=128)
-                note(
-                    f"safety LAND decision at t={safety_t - t_start:.3f}s ({decision.reason}); "
-                    f"awaiting caller land protocol (no on_safety_action)"
-                )
-                # Mark so we do not re-apply flight commands; caller still must land.
-                safety_initiated = True
 
     last_new_frame_mono = t_start
     vision_crash_logged = False
+    last_decision = None
+    last_snap_for_log = None
     try:
-        while core.state.reason is None:
+        while True:
             now = mono()
-            # Hard deadline — never spin forever if a state forgets to terminate
-            if now >= core.state.end_mono:
+            if _process_stopping():
+                note("wall_hover: process stop")
+                break
+            if landing_hold:
+                # Own the link until engine-off (space). Other keys stay ignored.
+                # Check space / external emergency before re-asserting LAND —
+                # console stop calls emergency() immediately and clears land_hold;
+                # hold_land() must not undo that.
+                def _end_land_hold_engine_off(why: str) -> None:
+                    nonlocal landing_hold, safety_initiated, safety_t
+                    if fly:
+                        drone.emergency()
+                    core.state.reason = "stop"
+                    core.state.safety = SafetyAction.EMERGENCY
+                    safety_initiated = True
+                    safety_t = mono()
+                    landing_hold = False
+                    note(f"land hold: engine off at t={safety_t - t_start:.3f}s ({why})")
+                    if on_safety_action:
+                        try:
+                            on_safety_action("emergency")
+                        except Exception as exc:
+                            note(f"safety emergency callback failed: {exc!r}")
+
+                if msvcrt is not None and msvcrt.kbhit():
+                    key = msvcrt.getch()
+                    if key == b" ":
+                        _end_land_hold_engine_off("space")
+                        break
+                    note(f"land hold: key {key!r} ignored; LAND continues")
+                # Console may have already called emergency() (land_hold cleared)
+                # between our last hold() and now — exit without reasserting LAND.
+                if fly and not bool(getattr(drone, "land_hold", False)):
+                    _end_land_hold_engine_off("external_emergency")
+                    break
+                if now < next_tick:
+                    sleep(min(0.002, max(0.0, next_tick - now)))
+                    continue
+                next_tick = now + CONTROL_PERIOD_S
+                hold = getattr(drone, "hold_land", None)
+                if fly and callable(hold):
+                    hold()
+                elif fly:
+                    with drone.lock:
+                        drone.active = True
+                        drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
+                continue
+            if core.state.reason is not None and core.state.safety != SafetyAction.LAND:
+                break
+            # Flight time elapsed: land in this loop. Do not return to the caller.
+            if now >= core.state.end_mono and not landing_hold:
                 if core.state.reason is None:
                     core.state.reason = "time is up"
                     if core.state.armed:
                         core.state.safety = SafetyAction.LAND
+                if not core.state.landing_trigger_reason:
+                    core.state.landing_trigger_reason = core.state.reason or "time is up"
+                if core.state.armed or core.state.safety == SafetyAction.LAND:
+                    class _End:
+                        pass
+
+                    end = _End()
+                    end.reason = core.state.landing_trigger_reason
+                    end.safety = SafetyAction.LAND
+                    _begin_land_hold(end)
+                    continue
                 break
             # Ingest camera + finished vision immediately. Do not wait for the 20 ms
             # tick to submit a decoded frame or to consume a completed measurement.
@@ -711,11 +887,11 @@ def run_control_loop(
             if due:
                 next_tick = now + CONTROL_PERIOD_S
             t_rel = now - t_start
-            t_iter0 = now
             if last_cam_meta.get("camera_decode_timestamp") is not None:
                 age = 1000.0 * max(0.0, now - float(last_cam_meta["camera_decode_timestamp"]))
                 last_cam_meta["camera_publish_age_ms"] = age
                 last_cam_meta["vision_input_age_ms"] = age
+            t_iter0 = now
             control_intervals_ms.append(1000.0 * dt_loop)
             timing = {
                 "vision_submit_ms": float(ingest_submit_ms),
@@ -735,6 +911,27 @@ def run_control_loop(
             }
             ingest_record_ms = 0.0
             ingest_submit_ms = 0.0
+
+            # Pre-takeoff: keep absolute sticky. One missed joint match must not
+            # dump to LOCAL (which starves the absolute watchdog during arming).
+            tracker.allow_local_acquisition = core.state.phase not in (
+                Phase.WAITING_FOR_REFERENCE,
+                Phase.ARMING,
+                Phase.POST_ARM_VALIDATION,
+            )
+            # Archive lost LOCAL refs only after takeoff/liftoff (pose rematch).
+            tracker.allow_ref_archive = bool(
+                getattr(core.state, "lifted", False)
+                or core.state.phase
+                in (
+                    Phase.TAKEOFF,
+                    Phase.TAKEOFF_WALL,
+                    Phase.COAST_CLIMB,
+                    Phase.STOP_CLIMB,
+                    Phase.HOLD,
+                    Phase.DEGRADED_HOVER,
+                )
+            )
 
             key = pending_key
             pending_key = None
@@ -787,13 +984,35 @@ def run_control_loop(
             t_dec0 = mono()
             decision = core.tick(now, ev)
             timing["control_decision_ms"] = 1000.0 * (mono() - t_dec0)
+            last_decision = decision
+            last_snap_for_log = new_snap if new_snap is not None else ev.latest_snap
 
             if decision.note:
                 note(f"wall_hover: {decision.note}")
 
             # 3) Safety first — before diagnostics / disk / ordinary sticks.
+            # The landing row is written after the safety command, so the reason
+            # reaches the black box without delaying the command.
             if decision.safety != SafetyAction.NONE:
                 _initiate_safety(decision)
+                try:
+                    _log_row(
+                        log,
+                        t_rel,
+                        decision,
+                        tracker,
+                        ctrl,
+                        now,
+                        last_snap_for_log,
+                        dt_loop,
+                        drone,
+                        timing=timing,
+                        cam_meta=last_cam_meta,
+                    )
+                except Exception as exc:
+                    note(f"log row after safety failed: {exc!r}")
+                if landing_hold or decision.safety == SafetyAction.LAND:
+                    continue
                 break
 
             # 4) Apply ordinary control commands.
@@ -1158,6 +1377,21 @@ def _control_timing_summary(
     }
 
 
+def _track_class(meas, tracker) -> str:
+    """direct origin, derived absolute, relative, or lost. Same split as the benchmark."""
+    if meas is None or not meas.valid:
+        return "lost"
+    mode = meas.pose_mode.value if hasattr(meas.pose_mode, "value") else str(meas.pose_mode)
+    if meas.absolute_to_origin and mode == "ABSOLUTE":
+        origin = int(getattr(tracker, "origin_id", -2))
+        if int(meas.reference_id) == origin:
+            return "direct"
+        return "derived"
+    if mode in ("RELATIVE", "LOCAL"):
+        return "relative"
+    return "lost"
+
+
 def _log_row(
     log, t_rel, decision, tracker, ctrl, now, snap, dt_loop, drone, timing=None, cam_meta=None
 ):
@@ -1183,6 +1417,26 @@ def _log_row(
             f"{decision.obs.get('x', 0):.1f}",
             f"{decision.obs.get('y', 0):.1f}",
             f"{decision.obs.get('s', 1):.3f}",
+            (
+                f"{float(getattr(meas, 'conf_s', 0.0) or 0.0):.3f}"
+                if meas is not None
+                else ""
+            ),
+            (
+                f"{float(getattr(meas, 'conf_x', 0.0) or 0.0):.3f}"
+                if meas is not None
+                else ""
+            ),
+            (
+                f"{float(getattr(meas, 'conf_y', 0.0) or 0.0):.3f}"
+                if meas is not None
+                else ""
+            ),
+            (
+                f"{float(getattr(meas, 'conf_track', 0.0) or 0.0):.3f}"
+                if meas is not None
+                else ""
+            ),
             int(decision.obs.get("n", 0)),
             tracker.soft_rekeys + tracker.hard_resets,
             f"{info.get('vx', decision.obs.get('vx', 0)):.1f}",
@@ -1259,7 +1513,10 @@ def _log_row(
             int(float(info.get("liftoff_confirmed", 0))),
             f"{float(info.get('thr_phase_base', 0)):.2f}",
             f"{float(info.get('thr_alt', 0)):.2f}",
+            f"{float(info.get('thr_alt_raw', info.get('thr_alt', 0))):.2f}",
             f"{float(info.get('thr_att', 0)):.2f}",
+            int(float(info.get("alt_cut_eligible", 0) or 0)),
+            int(float(info.get("alt_cut_allow", 0) or 0)),
             f"{float(info.get('thr_final', decision.req_thr)):.2f}",
             f"{float(info.get('vs_filt', info.get('vs', 0))):.4f}",
             f"{float(info.get('s_pred', decision.obs.get('s', 1))):.4f}",
@@ -1267,6 +1524,8 @@ def _log_row(
             f"{float(info.get('pitch_from_vs', 0)):.2f}",
             int(float(info.get("relative_damping_active", 0))),
             info.get("attitude_suppress_reason", ""),
+            int(float(info.get("sticks_hold_active", 0))),
+            info.get("sticks_hold_reason", ""),
             int(float(info.get("close_relieved", 0))),
             f"{float(info.get('close_release_rate', 0)):.1f}",
             info.get("close_release_reason", ""),
@@ -1395,6 +1654,12 @@ def _log_row(
             getattr(meas, "local_replacement_block_reason", "") if meas else "",
             _fmt_opt(getattr(meas, "local_reset_cooldown_remaining_ms", None) if meas else None, "{:.1f}"),
             _fmt_opt(getattr(meas, "absolute_watchdog_remaining_ms", None) if meas else None, "{:.1f}"),
+            int(getattr(meas, "archived_ref_count", 0) or 0) if meas else 0,
+            int(getattr(meas, "rematch_ref_id", -1) if meas else -1),
+            getattr(meas, "rematch_dx", "") if meas else "",
+            getattr(meas, "rematch_dy", "") if meas else "",
+            getattr(meas, "rematch_s_edge", "") if meas else "",
+            int(getattr(meas, "carry_seed_active", 0) or 0) if meas else 0,
             int(getattr(meas, "camera_frame_id", 0) or 0) if meas else "",
             _fmt_opt(getattr(meas, "camera_capture_timestamp", None) if meas else None, "{:.4f}"),
             int(getattr(meas, "camera_buffer_size", 0) or 0) if meas else "",
@@ -1465,5 +1730,180 @@ def _log_row(
             # (NameError on camera_interface_mode crashed pre-takeoff flights 134646/700/743).
             cam_meta.get("camera_interface_mode", ""),
             int(cam_meta.get("camera_interface_error_count", 0) or 0),
+            getattr(getattr(tracker, "preprocess", None), "key", "none") if tracker is not None else "none",
+            _track_class(meas, tracker),
+            int(getattr(meas, "n_detected", 0) or 0) if meas else 0,
+            f"{meas.reference_age_ms:.1f}" if meas else "",
+            int(getattr(meas, "ecc_invoked", 0) or 0) if meas else 0,
+            getattr(meas, "ecc_initial_warp", "") if meas else "",
+            getattr(meas, "ecc_phase_dx", "") if meas else "",
+            getattr(meas, "ecc_phase_dy", "") if meas else "",
+            getattr(meas, "ecc_phase_response", "") if meas else "",
+            int(getattr(meas, "ecc_converged", 0) or 0) if meas else 0,
+            getattr(meas, "ecc_exception", "") if meas else "",
+            getattr(meas, "ecc_cc", "") if meas else "",
+            getattr(meas, "ecc_dx", "") if meas else "",
+            getattr(meas, "ecc_dy", "") if meas else "",
+            getattr(meas, "ecc_scale", "") if meas else "",
+            getattr(meas, "ecc_cells", "") if meas else "",
+            getattr(meas, "ecc_eligible_cells", "") if meas else "",
+            getattr(meas, "ecc_supporting_cells", "") if meas else "",
+            getattr(meas, "ecc_required_cells", "") if meas else "",
+            getattr(meas, "ecc_support_ratio", "") if meas else "",
+            getattr(meas, "ecc_flat_cells", "") if meas else "",
+            getattr(meas, "ecc_oob_cells", "") if meas else "",
+            getattr(meas, "ecc_disagreeing_cells", "") if meas else "",
+            getattr(meas, "ecc_supporting_rows", "") if meas else "",
+            getattr(meas, "ecc_supporting_columns", "") if meas else "",
+            getattr(meas, "ecc_reproj", "") if meas else "",
+            getattr(meas, "ecc_coverage", "") if meas else "",
+            getattr(meas, "ecc_overlap_ratio", "") if meas else "",
+            getattr(meas, "ecc_post_zncc", "") if meas else "",
+            getattr(meas, "ecc_reject_reason", "") if meas else "",
+            int(getattr(meas, "ecc_deadline_exceeded", 0) or 0) if meas else 0,
+            int(getattr(meas, "ecc_legacy_min_abs_inliers", 0) or 0) if meas else 0,
+            getattr(meas, "match_fail_reason", "") if meas else "",
+            _fmt_opt(getattr(meas, "reference_sharpness", None) if meas else None, "{:.1f}"),
+            getattr(meas, "reference_quality_tier", "") if meas else "",
+            getattr(meas, "reference_acceptance_or_rejection_reason", "") if meas else "",
+            int(getattr(meas, "gradient_candidate_patches", 0) or 0) if meas else 0,
+            int(getattr(meas, "gradient_selected_patches", 0) or 0) if meas else 0,
+            int(getattr(meas, "gradient_reliable_matches", 0) or 0) if meas else 0,
+            int(getattr(meas, "gradient_consensus_inliers", 0) or 0) if meas else 0,
+            getattr(meas, "gradient_consensus_ratio", "") if meas else "",
+            getattr(meas, "gradient_median_similarity", "") if meas else "",
+            getattr(meas, "gradient_median_peak_margin", "") if meas else "",
+            getattr(meas, "gradient_dx", "") if meas else "",
+            getattr(meas, "gradient_dy", "") if meas else "",
+            getattr(meas, "gradient_scale", "") if meas else "",
+            getattr(meas, "gradient_rotation_deg", "") if meas else "",
+            int(getattr(meas, "gradient_translation_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "gradient_scale_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "gradient_rotation_valid", 0) or 0) if meas else 0,
+            getattr(meas, "gradient_scale_pairwise_median", "") if meas else "",
+            getattr(meas, "gradient_scale_pairwise_mad", "") if meas else "",
+            getattr(meas, "gradient_spatial_baseline", "") if meas else "",
+            getattr(meas, "gradient_median_reprojection_error", "") if meas else "",
+            getattr(meas, "gradient_processing_ms", "") if meas else "",
+            getattr(meas, "gradient_model_type", "") if meas else "",
+            getattr(meas, "gradient_rejection_reason", "") if meas else "",
+            getattr(meas, "gradient_scale_rejection_reason", "") if meas else "",
+            getattr(meas, "gradient_patch_viz", "") if meas else "",
+            int(getattr(meas, "joint_candidate_patches", 0) or 0) if meas else 0,
+            int(getattr(meas, "joint_selected_patches", 0) or 0) if meas else 0,
+            int(getattr(meas, "joint_contributing_patches", 0) or 0) if meas else 0,
+            getattr(meas, "joint_best_score", "") if meas else "",
+            getattr(meas, "joint_second_best_score", "") if meas else "",
+            getattr(meas, "joint_peak_margin", "") if meas else "",
+            getattr(meas, "joint_peak_to_sidelobe_ratio", "") if meas else "",
+            getattr(meas, "joint_dx", "") if meas else "",
+            getattr(meas, "joint_dy", "") if meas else "",
+            getattr(meas, "joint_scale", "") if meas else "",
+            int(getattr(meas, "joint_dx_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "joint_dy_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "joint_scale_valid", 0) or 0) if meas else 0,
+            getattr(meas, "joint_dx_confidence", "") if meas else "",
+            getattr(meas, "joint_dy_confidence", "") if meas else "",
+            getattr(meas, "joint_scale_confidence", "") if meas else "",
+            getattr(meas, "joint_raw_dx", "") if meas else "",
+            getattr(meas, "joint_raw_dy", "") if meas else "",
+            getattr(meas, "joint_raw_scale", "") if meas else "",
+            getattr(meas, "joint_raw_dx_confidence", "") if meas else "",
+            getattr(meas, "joint_raw_dy_confidence", "") if meas else "",
+            getattr(meas, "joint_raw_scale_confidence", "") if meas else "",
+            getattr(meas, "joint_margin_x", "") if meas else "",
+            getattr(meas, "joint_margin_y", "") if meas else "",
+            getattr(meas, "joint_margin_scale", "") if meas else "",
+            getattr(meas, "joint_competitor_x", "") if meas else "",
+            getattr(meas, "joint_competitor_y", "") if meas else "",
+            getattr(meas, "joint_competitor_scale", "") if meas else "",
+            getattr(meas, "joint_overlap", "") if meas else "",
+            int(getattr(meas, "joint_boundary_peak", 0) or 0) if meas else 0,
+            getattr(meas, "joint_heatmap_ms", "") if meas else "",
+            getattr(meas, "joint_search_ms", "") if meas else "",
+            getattr(meas, "joint_total_ms", "") if meas else "",
+            getattr(meas, "joint_rejection_reason", "") if meas else "",
+            getattr(meas, "joint_scale_rejection_reason", "") if meas else "",
+            getattr(meas, "joint_dx_rejection_reason", "") if meas else "",
+            getattr(meas, "joint_dy_rejection_reason", "") if meas else "",
+            getattr(meas, "joint_patch_viz", "") if meas else "",
+            getattr(meas, "joint_heatmap_b64", "") if meas else "",
+            getattr(meas, "joint_scale_profile", "") if meas else "",
+            getattr(meas, "joint_rotation_deg", "") if meas else "",
+            getattr(meas, "joint_rotation_confidence", "") if meas else "",
+            int(getattr(meas, "joint_rotation_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "joint_rotation_boundary", 0) or 0) if meas else 0,
+            getattr(meas, "joint_rotation_profile", "") if meas else "",
+            getattr(meas, "joint_margin_rotation", "") if meas else "",
+            getattr(meas, "joint_competitor_rotation", "") if meas else "",
+            getattr(meas, "joint_raw_rotation_deg", "") if meas else "",
+            getattr(meas, "joint_raw_rotation_confidence", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_score", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_dx", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_dy", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_scale", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_margin_x", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_margin_y", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_margin_scale", "") if meas else "",
+            getattr(meas, "joint_zero_rotation_overlap", "") if meas else "",
+            getattr(meas, "joint_rotation_score_gain", "") if meas else "",
+            getattr(meas, "joint_rotation_search_ms", "") if meas else "",
+            getattr(meas, "joint_preprocess_ms", "") if meas else "",
+            getattr(meas, "joint_template_ms", "") if meas else "",
+            getattr(meas, "joint_aggregate_ms", "") if meas else "",
+            getattr(meas, "joint_confidence_ms", "") if meas else "",
+            getattr(meas, "joint_pred_dx", "") if meas else "",
+            getattr(meas, "joint_pred_dy", "") if meas else "",
+            getattr(meas, "joint_search_dx_min", "") if meas else "",
+            getattr(meas, "joint_search_dx_max", "") if meas else "",
+            getattr(meas, "joint_search_dy_min", "") if meas else "",
+            getattr(meas, "joint_search_dy_max", "") if meas else "",
+            int(getattr(meas, "joint_translation_boundary", 0) or 0) if meas else 0,
+            getattr(meas, "joint_frame_age_start_ms", "") if meas else "",
+            getattr(meas, "joint_frame_age_end_ms", "") if meas else "",
+            getattr(meas, "joint_queue_wait_ms", "") if meas else "",
+            int(getattr(meas, "edge_normal_invoked", 0) or 0) if meas else 0,
+            getattr(meas, "edge_normal_scale", "") if meas else "",
+            getattr(meas, "edge_normal_scale_delta", "") if meas else "",
+            getattr(meas, "edge_normal_scale_sigma", "") if meas else "",
+            int(getattr(meas, "edge_normal_scale_valid", 0) or 0) if meas else 0,
+            int(getattr(meas, "edge_normal_scale_observable", 0) or 0) if meas else 0,
+            getattr(meas, "edge_normal_direction", "") if meas else "",
+            int(getattr(meas, "edge_normal_direction_valid", 0) or 0) if meas else 0,
+            getattr(meas, "edge_normal_snr", "") if meas else "",
+            getattr(meas, "edge_normal_median_residual", "") if meas else "",
+            int(getattr(meas, "edge_normal_n_inliers", 0) or 0) if meas else 0,
+            getattr(meas, "edge_normal_ms", "") if meas else "",
+            getattr(meas, "edge_normal_rejection_reason", "") if meas else "",
+            int(getattr(meas, "edge_normal_spatial_ok", 0) or 0) if meas else 0,
+            int(getattr(meas, "edge_normal_used", 0) or 0) if meas else 0,
+            getattr(meas, "scale_source", "") if meas else "",
+            getattr(meas, "ctrl_xy_mode", "") if meas else "",
+            getattr(meas, "proj_dx", "") if meas else "",
+            getattr(meas, "proj_conf", "") if meas else "",
+            getattr(meas, "proj_ms", "") if meas else "",
+            getattr(meas, "proj_disagree_px", "") if meas else "",
+            int(getattr(meas, "proj_ambiguous", 0) or 0) if meas else 0,
+            getattr(meas, "rot_cross_x", "") if meas else "",
+            getattr(meas, "legacy_dx", "") if meas else "",
+            getattr(meas, "inc_dx", "") if meas else "",
+            getattr(meas, "theta_inc_deg", "") if meas else "",
+            getattr(meas, "theta_ref_deg", "") if meas else "",
+            info.get("raw_vx", ""),
+            info.get("filtered_vx", ""),
+            info.get("velocity_valid", ""),
+            info.get("velocity_rejection_reason", ""),
+            info.get("reference_discontinuity", ""),
+            info.get("estimator_switch", ""),
+            info.get("position_correction", ""),
+            info.get("capture_dt_ms", ""),
+            info.get("x_evidence_age_ms", ""),
+            info.get("y_evidence_age_ms", ""),
+            info.get("scale_evidence_age_ms", ""),
+            info.get("roll_feedback_weight", ""),
+            info.get("pitch_feedback_weight", ""),
+            info.get("roll_expiration_reason", ""),
+            info.get("pitch_expiration_reason", ""),
+            info.get("command_source_per_axis", ""),
         ]
     )

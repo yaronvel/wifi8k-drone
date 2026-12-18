@@ -5,6 +5,7 @@ Camera, vision worker, UDP, disk and Git stay outside this module.
 """
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -20,7 +21,11 @@ MEASUREMENT_STALE_MS = 250.0
 TRACK_LOST_LAND_S = 1.0
 REF_ACQUIRE_TIMEOUT_S = 8.0
 POST_ARM_VALIDATE_S = 1.0  # fresh absolute meas required after arm; same scale as loss watchdog
-STOP_CLIMB_Y_LOCK_TIMEOUT_S = 1.0  # fallback Y-lock if normal calm lock has not fired
+STOP_CLIMB_Y_LOCK_TIMEOUT_S = 0.2  # fallback Y-lock if y has not settled; no absolute/fresh requirement
+STOP_CLIMB_ENABLE_Y_S = 0.5  # clear ignore_y + assume liftoff this long after STOP_CLIMB entry
+# Abort when accepted control scale jumps by more than this fraction in one update
+# (catches broken local-rematch / carry-seed scale rewrites).
+SCALE_JUMP_ABORT_FRAC = 0.10
 # Degraded hover: continue LOCAL/RELATIVE stabilization after absolute timeout.
 # Independent of TRACK_LOST_LAND_S — do not substitute usable-visual age for absolute age.
 DEGRADED_HOVER_VISUAL_LOST_S = 1.0
@@ -126,14 +131,17 @@ class FlightConfig:
     lift_px: float = 20.0
     stop_climb_after_s: float = 0.5
     stop_climb_thr: int = -20
-    float_thr: int = 10
+    float_thr: int = 12
+    # Hard thr offset bounds outside takeoff (stick units from 128).
+    thr_min_after_takeoff: int = -40
+    thr_max_after_takeoff: int = 40
     vy_lock_thresh: float = 12.0
     vy_lock_streak: int = 4
     alt_lock_give_up_s: float = 8.0
     close_start: float = 1.05
-    close_step: int = 4
+    close_step: int = 10  # 0.8× prior 12
     close_step_s: float = 0.12
-    close_max_extra: int = 85
+    close_max_extra: int = 204  # 0.8× prior 255
     close_settle_ds: float = 0.04
     close_vs_relief: float = -0.08
     # Velocity-aware release of accumulated close_extra once approach reverses.
@@ -143,41 +151,43 @@ class FlightConfig:
     close_release_rate_fast: float = 800.0  # stick units / s
     close_resume_vs: float = 0.05  # hysteresis: clear approach again before re-escalate
     takeoff_roll_gain: float = 1.0
-    takeoff_pitch_gain: float = 2.0
+    takeoff_pitch_gain: float = 1.6  # 0.8× prior 2.0
     takeoff_roll_limit: int = 35
     close_roll_limit: int = 12
-    takeoff_close_step: int = 8
+    takeoff_close_step: int = 19  # 0.8× prior 24
     debug_roll_zero: bool = False
     # Attitude thr compensation (separate from altitude PD); applied in COAST/STOP/HOLD.
-    att_thr_boost_max: float = 18.0
+    att_thr_boost_max: float = 9.0
     # Relative-only damping while absolute is lost (never for lock/hover).
     rel_damp_kv: float = 0.10
-    rel_damp_kvs: float = 10.0
+    rel_damp_kvs: float = 24.0  # 0.8× prior 30 (was 10 before 3x)
     rel_damp_min_inliers: int = 15
     rel_damp_max_age_ms: float = 250.0
     rel_damp_min_conf: float = 0.20
-    # Independent LOCAL reference stabilization (bounded; never refreshes abs watchdog).
-    local_pd_limit_scale: float = 0.70
-    local_ignore_y: bool = True  # do not altitude-lock from a local reset
+    # Kept for log/config compatibility; local PD now uses the same limits as absolute.
+    local_pd_limit_scale: float = 1.0
+    local_ignore_y: bool = False
     hold_secs: float = 120.0
     want_fly: bool = True
     persist_trim: bool = False
     stale_ms: float = MEASUREMENT_STALE_MS
     track_lost_s: float = TRACK_LOST_LAND_S
+    # When False: never land / enter degraded-hover solely because absolute pose
+    # to origin went stale (LOCAL/relative continue). Camera-freeze checks remain.
+    absolute_watchdog: bool = False
     ref_timeout_s: float = REF_ACQUIRE_TIMEOUT_S
     post_arm_s: float = POST_ARM_VALIDATE_S
     arm_steps: Tuple[Tuple[int, float], ...] = ARM_STEPS
     hover_confirm_streak: int = HOVER_CONFIRM_STREAK
     lift_evidence_streak: int = LIFT_EVIDENCE_STREAK
-    # Early LAND while climb/coast unconfirmed and vision is unreliable (before full 1s abs watchdog).
-    # Evaluated on 180637: degradation began ~3.2s, float@3.59, abs loss@3.61, land@4.43.
-    # 0.35s after first bad/degraded observation aborts before impact sequence (~4.0s+).
+    # Continuous unreliable vision during takeoff means the aircraft left the reference.
+    # After this long, start the climb transition. It does not land.
     unconfirmed_takeoff_abort_s: float = 0.35
     # Jump liftoff: an absolute image jump of >= jump_liftoff_px within jump_liftoff_window_s,
     # followed by visual degradation within jump_liftoff_degrade_s, is the drone leaving the
-    # ground with motion blur (20261216-140304: ~11 px in 0.1 s, then LOST). It is handled
-    # as a climb cue (thr cut, then the absolute watchdog) instead of the 0.35 s abort.
-    # Slow ground drift (140227: ~4 px/s) and constant offsets (140150) do not qualify.
+    # ground with motion blur (20261216-140304: ~11 px in 0.1 s, then LOST). It starts the
+    # same climb transition immediately. Slow ground drift (140227: ~4 px/s) is not a jump;
+    # sustained vision loss still starts the climb after unconfirmed_takeoff_abort_s.
     jump_liftoff_px: float = 6.0
     jump_liftoff_window_s: float = 0.25
     jump_liftoff_degrade_s: float = 0.3
@@ -270,14 +280,24 @@ class FlightState:
     last_obs_y: Optional[float] = None
     last_obs_s: Optional[float] = None
     last_obs_capture_t: Optional[float] = None
+    scale_jump_abort: bool = False
+    scale_jump_abort_detail: str = ""
     y_baseline: float = 0.0
     # Cached *base* PD stick offsets (never include close_extra / phase thr)
     cmd_roll: int = 0
     cmd_pitch: int = 0
+    # Last pitch commanded while conf_s > 0; held when edge-normal/scale drops out.
+    last_scale_pitch: Optional[int] = None
     cmd_thr_pd: int = 0  # altitude thr correction only (HOLD)
     cmd_thr_att: int = 0  # attitude thr compensation (COAST/STOP/HOLD)
     cmd_info: Dict[str, float] = field(default_factory=dict)
     cmd_fresh: bool = False
+    # Freeze last emitted thr/pitch/roll until a successful current≠ref match.
+    held_roll: int = 0
+    held_pitch: int = 0
+    held_thr: int = 0
+    sticks_hold_active: bool = False
+    sticks_hold_reason: str = ""
     relative_damping_active: bool = False
     local_tracking_active: bool = False
     local_just_accepted: bool = False
@@ -452,7 +472,7 @@ def classify_measurement(
 
 
 def is_visual_stability_evidence(snap, st: FlightState, cfg: FlightConfig) -> bool:
-    """NEW absolute observation that counts toward visual hover stability."""
+    """Fresh absolute or local observation that counts toward visual hover stability."""
     if snap is None:
         return False
     if snap.state != TrackingState.TRACKING:
@@ -460,7 +480,10 @@ def is_visual_stability_evidence(snap, st: FlightState, cfg: FlightConfig) -> bo
     meas = snap.measurement
     if meas is None or not meas.valid:
         return False
-    if meas.pose_mode != PoseMode.ABSOLUTE or not meas.absolute_to_origin:
+    pose = getattr(meas, "pose_mode", None)
+    abs_ok = pose == PoseMode.ABSOLUTE and bool(getattr(meas, "absolute_to_origin", False))
+    local_ok = pose == PoseMode.LOCAL
+    if not abs_ok and not local_ok:
         return False
     return (
         abs(st.obs_vx) <= cfg.vy_lock_thresh
@@ -496,6 +519,7 @@ class FlightCore:
         st.cmd_tx_roll_delta = 0
         st.alt_locked = False
         st.y_baseline = 0.0
+        st.last_scale_pitch = None
         self.ctrl.reset_motion()
 
     def init_post_arm_for_replay(self, now: float, *, origin_capture_t: Optional[float] = None) -> None:
@@ -579,6 +603,8 @@ class FlightCore:
         return now - st.last_usable_capture_t
 
     def _watchdog_expired(self, st: FlightState, now: float) -> bool:
+        if not bool(getattr(self.cfg, "absolute_watchdog", False)):
+            return False
         age = self._abs_age_s(st, now)
         if age is None:
             return False
@@ -710,6 +736,25 @@ class FlightCore:
                 "x": round(float(st.obs_x), 2),
                 "y": round(float(st.obs_y), 2),
                 "jump_seen_age_s": round(now - float(st.jump_seen_t or now), 3),
+            }
+        )
+
+    def _declare_vision_takeoff(self, st: FlightState, cfg: FlightConfig, now: float) -> None:
+        """Unreliable vision before the climb cue: takeoff happened, enter the climb transition."""
+        st.climb_t = now
+        st.t_climb = now - st.t0
+        st.initial_climb_started = True
+        st.ramp = cfg.stop_climb_thr
+        st.climb_peak_abs_y = abs(float(st.obs_y))
+        st.climb_sign = 1.0 if st.obs_y >= 0.0 else -1.0
+        st.climb_lift_streak = 1 if abs(float(st.obs_y)) >= cfg.lift_px else 0
+        st.unconfirmed_degrade_t = None
+        st.flight_events.append(
+            {
+                "event": "vision_takeoff",
+                "t": now - st.t0,
+                "x": round(float(st.obs_x), 2),
+                "y": round(float(st.obs_y), 2),
             }
         )
 
@@ -911,30 +956,91 @@ class FlightCore:
         elif not st.local_tracking_active:
             st.local_reference_age_ms = 0.0
 
+    def _stick_hold_applicable(self, st: FlightState) -> bool:
+        """Vision-driven stick hold; never freezes open-loop arm / initial climb."""
+        if not st.armed or not st.post_arm_ok:
+            return False
+        if st.phase == Phase.ARMING:
+            return False
+        if st.phase in (Phase.WAITING_FOR_REFERENCE, Phase.POST_ARM_VALIDATION):
+            return False
+        if st.phase in (Phase.TAKEOFF, Phase.TAKEOFF_WALL) and not st.initial_climb_started:
+            return False
+        return True
+
+    @staticmethod
+    def _meas_ref_id(meas) -> int:
+        rid = int(getattr(meas, "reference_id", -1) or -1)
+        pose = getattr(meas, "pose_mode", None)
+        local_active = bool(getattr(meas, "local_reference_active", False))
+        if local_active or pose == PoseMode.LOCAL:
+            lid = int(getattr(meas, "local_reference_id", -1) or -1)
+            if lid >= 0:
+                rid = lid
+        return rid
+
+    @classmethod
+    def _meas_allows_stick_update(cls, meas) -> bool:
+        """True when current frame successfully compared to a different reference frame."""
+        if meas is None:
+            return False
+        fid = int(getattr(meas, "frame_id", -1) or -1)
+        rid = cls._meas_ref_id(meas)
+        # If either id is unknown, allow update (cannot prove current==ref).
+        if fid < 0 or rid < 0:
+            return True
+        return fid != rid
+
+    def _enter_sticks_hold(self, st: FlightState, reason: str) -> None:
+        if not self._stick_hold_applicable(st):
+            return
+        st.sticks_hold_active = True
+        st.sticks_hold_reason = str(reason or "hold")
+        # Keep last emitted sticks; do not zero attitude.
+        st.cmd_fresh = True
+        st.cmd_roll = int(st.held_roll)
+        st.cmd_pitch = int(st.held_pitch)
+        st.cmd_thr_pd = 0
+        st.cmd_thr_att = 0
+        st.attitude_suppress_reason = st.sticks_hold_reason
+
+    def _clear_sticks_hold(self, st: FlightState) -> None:
+        st.sticks_hold_active = False
+        st.sticks_hold_reason = ""
+
     def _on_local_reference_accepted(self, st: FlightState, now: float, meas) -> None:
-        """Reset reference-dependent controller state without restarting takeoff."""
+        """Reset reference-dependent controller state without restarting takeoff.
+
+        When vision carry-seeds the prior x/y/s onto the new LOCAL ref, keep the
+        altitude baseline and scale-pitch evidence so control does not treat the
+        continuous pose as a fresh (0,0,1) origin.
+        """
         st.local_tracking_active = True
         st.local_just_accepted = True
         st.last_local_usable_capture_t = float(meas.capture_t)
+        carry = bool(getattr(meas, "carry_seed_active", 0))
         self.ctrl.reset_motion()
         self._clear_close_state(st)
         self._clear_relative_damping_state(st)
-        st.obs_vx = st.obs_vy = st.obs_vs = 0.0
-        st.last_obs_capture_t = None
-        st.last_obs_x = st.last_obs_y = st.last_obs_s = None
+        if not carry:
+            st.obs_vx = st.obs_vy = st.obs_vs = 0.0
+            st.last_obs_capture_t = None
+            st.last_obs_x = st.last_obs_y = st.last_obs_s = None
+            st.last_scale_pitch = None
+            # Fresh independent LOCAL origin → re-baseline altitude at y=0.
+            st.y_baseline = 0.0
         self._prev_pd_capture = None
-        # Never promote a local reset into altitude lock / confirmed hover.
         st.alt_lock_meas_streak = 0
         st.calm_y_samples.clear()
-        st.alt_lock_candidate = False
-        st.altitude_lock_rejection_reason = "local_reference_no_altitude_lock"
-        self._revoke_hover(st)
+        # Hold sticks until current≠ref (identity acquire frame must not drive PD).
+        self._enter_sticks_hold(st, "new_reference")
         st.flight_events.append(
             {
                 "event": "local_reference_accepted",
                 "t": now - st.t0,
                 "local_reference_id": int(getattr(meas, "local_reference_id", -1)),
                 "local_reset_count": int(getattr(meas, "local_reset_count", 0)),
+                "carry_seed": int(carry),
             }
         )
 
@@ -1043,7 +1149,10 @@ class FlightCore:
             return f"tracking_state={snap.state.value if hasattr(snap.state, 'value') else snap.state}"
         if not meas.valid:
             return "measurement_invalid"
-        if meas.pose_mode != PoseMode.ABSOLUTE or not getattr(meas, "absolute_to_origin", False):
+        pose = getattr(meas, "pose_mode", None)
+        abs_ok = pose == PoseMode.ABSOLUTE and bool(getattr(meas, "absolute_to_origin", False))
+        local_ok = pose == PoseMode.LOCAL
+        if not abs_ok and not local_ok:
             return "not_absolute_to_origin"
         dtheta = abs(float(getattr(meas, "dtheta_deg", 0.0) or 0.0))
         if dtheta > ALT_LOCK_MAX_ABS_DTHETA_DEG:
@@ -1176,6 +1285,15 @@ class FlightCore:
             was_rel = st.relative_damping_active
             was_local = st.local_tracking_active
             self._update_obs(st, meas)
+            if st.scale_jump_abort:
+                self._terminate(
+                    st,
+                    now,
+                    f"scale jump >{100.0 * SCALE_JUMP_ABORT_FRAC:.0f}% "
+                    f"({st.scale_jump_abort_detail})",
+                    SafetyAction.LAND,
+                )
+                return self._decision(st, now)
             # Stability / hover revoke BEFORE PD so trim cannot use stale confirmation.
             if st.alt_locked:
                 if is_visual_stability_evidence(snap, st, cfg):
@@ -1204,51 +1322,80 @@ class FlightCore:
                 self._on_absolute_restored_from_local(st, now, meas)
                 note = ((note + "; ") if note else "") + "absolute recovered from local"
             st.local_tracking_active = False
-            self._apply_pd(st, cfg, meas, now)
-            st.cmd_fresh = True
-            st.attitude_suppress_reason = ""
+            if self._meas_allows_stick_update(meas):
+                self._apply_pd(st, cfg, meas, now)
+                self._clear_sticks_hold(st)
+                st.cmd_fresh = True
+                st.attitude_suppress_reason = ""
+            else:
+                # Same frame as reference (or unknown denied) — freeze last sticks.
+                self._enter_sticks_hold(st, "current_eq_ref")
             st.relative_damping_active = False
         elif local_meas is not None:
-            # LOCAL PD: stabilize vs independent ref. Does NOT refresh absolute watchdog.
+            # LOCAL PD: same stick/altitude behavior as absolute; does not refresh abs watchdog.
             first_local = not st.local_tracking_active
             reason_l = str(getattr(local_meas, "reason", "") or "")
             need_coord_reset = bool(getattr(local_meas, "local_coordinate_reset", False))
-            if (
+            new_local_ref = (
                 first_local
                 or reason_l == "local_reference_acquired"
                 or need_coord_reset
-            ):
+            )
+            if new_local_ref:
                 self._on_local_reference_accepted(st, now, local_meas)
                 save_local_ref = True
                 note = ((note + "; ") if note else "") + (
                     f"local reference acquired id={getattr(local_meas, 'local_reference_id', -1)}"
                 )
             self._update_obs(st, local_meas)
+            if st.scale_jump_abort:
+                self._terminate(
+                    st,
+                    now,
+                    f"scale jump >{100.0 * SCALE_JUMP_ABORT_FRAC:.0f}% "
+                    f"({st.scale_jump_abort_detail})",
+                    SafetyAction.LAND,
+                )
+                return self._decision(st, now)
+            if st.alt_locked and not new_local_ref:
+                if is_visual_stability_evidence(ev.new_snap, st, cfg):
+                    st.hover_confirm_meas_streak += 1
+                    if st.hover_confirm_meas_streak >= cfg.hover_confirm_streak:
+                        if not st.confirmed_hover:
+                            st.t_hover = now - st.t0
+                        st.confirmed_hover = True
+                else:
+                    self._revoke_hover(st)
             st.last_local_usable_capture_t = float(local_meas.capture_t)
             st.diag_local_ref_t = float(
                 getattr(local_meas, "capture_t", now)
             ) - float(getattr(local_meas, "local_reference_age_ms", 0.0) or 0.0) / 1000.0
             self._clear_relative_damping_state(st)
             self._note_reliable_visual(st, now, local_meas, source="LOCAL")
-            self._apply_pd(st, cfg, local_meas, now, local_mode=True)
-            st.cmd_fresh = True
-            st.attitude_suppress_reason = ""
+            # New reference acquisition never updates sticks; need a later current≠ref match.
+            if new_local_ref:
+                self._enter_sticks_hold(st, "new_reference")
+            elif self._meas_allows_stick_update(local_meas):
+                self._apply_pd(st, cfg, local_meas, now)
+                self._clear_sticks_hold(st)
+                st.cmd_fresh = True
+                st.attitude_suppress_reason = ""
+            else:
+                self._enter_sticks_hold(st, "current_eq_ref")
             st.relative_damping_active = False
             st.local_tracking_active = True
             st.local_just_accepted = False
-            self._revoke_hover(st)
-            if not st.alt_locked:
-                st.alt_lock_meas_streak = 0
-                st.calm_y_samples.clear()
-                st.alt_lock_candidate = False
-                st.altitude_lock_rejection_reason = "local_reference_no_altitude_lock"
         elif rel_meas is not None:
-            # Temporary damping only — does not refresh absolute watchdog or enable lock/hover.
-            self._apply_relative_damping(st, cfg, rel_meas, now)
+            # Relative is not a ref compare — do not unlock or rewrite sticks.
             self._note_reliable_visual(st, now, rel_meas, source="RELATIVE")
-            st.cmd_fresh = True
             st.relative_damping_active = True
-            st.attitude_suppress_reason = ""
+            if st.sticks_hold_active or self._stick_hold_applicable(st):
+                self._enter_sticks_hold(st, "relative_only_no_ref_match")
+            else:
+                # Pre-hover: keep prior relative damping behavior for continuity.
+                self._apply_relative_damping(st, cfg, rel_meas, now)
+                st.cmd_fresh = True
+                st.attitude_suppress_reason = ""
             self._revoke_hover(st)
             if not st.alt_locked:
                 st.alt_lock_meas_streak = 0
@@ -1256,21 +1403,29 @@ class FlightCore:
                 st.alt_lock_candidate = False
                 st.altitude_lock_rejection_reason = "relative_only_no_altitude_lock"
         elif new_invalid or stale:
-            # Hold last relative damping while that measurement is still fresh (control is faster than vision).
-            rel_hold = False
-            if st.relative_damping_active and st.rel_last_capture_t is not None:
-                age_ms = 1000.0 * (now - float(st.rel_last_capture_t))
-                if age_ms <= cfg.rel_damp_max_age_ms:
-                    rel_hold = True
-                    st.cmd_fresh = True
-                    st.attitude_suppress_reason = ""
-            if not rel_hold:
-                st.cmd_fresh = False
-                st.cmd_roll = 0
-                st.cmd_pitch = int(self.ctrl.pitch_bias)
-                st.cmd_thr_pd = 0
-                st.cmd_thr_att = 0
-                st.attitude_suppress_reason = "no_usable_absolute_or_relative"
+            # Control runs faster than vision: hold last LOCAL while still fresh.
+            # Only hold when there is no newer snap this tick — a new failed match must win.
+            local_hold = False
+            if ev.new_snap is None and st.local_tracking_active:
+                latest_m = (
+                    getattr(ev.latest_snap, "measurement", None)
+                    if ev.latest_snap is not None
+                    else None
+                )
+                if self._local_pd_ok(latest_m, now, cfg):
+                    local_hold = True
+                    # Keep previous LOCAL sticks (already cmd_*); still under hold policy.
+                    if st.sticks_hold_active:
+                        self._enter_sticks_hold(st, st.sticks_hold_reason or "local_measurement_hold")
+                    else:
+                        st.cmd_fresh = True
+                        st.attitude_suppress_reason = ""
+                    st.active_control_source = "LOCAL"
+                    st.reliable_visual_age_ms = float(latest_m.age_ms(now))
+                    st.diag_last_usable_visual_capture_t = float(latest_m.capture_t)
+            if not local_hold:
+                # Invalid/stale picture: freeze last thr/pitch/roll (do not zero attitude).
+                self._enter_sticks_hold(st, "no_usable_absolute_or_relative")
                 st.active_control_source = "NONE"
                 self._clear_reliable_visual_streak(st)
                 self.ctrl.reset_motion()
@@ -1284,9 +1439,10 @@ class FlightCore:
                 st.alt_lock_meas_streak = 0
                 st.calm_y_samples.clear()
                 st.alt_lock_candidate = False
-                st.altitude_lock_rejection_reason = (
-                    "relative_damping_hold" if rel_hold else "tracking_gap_or_invalid"
-                )
+                if local_hold:
+                    st.altitude_lock_rejection_reason = "local_measurement_hold"
+                else:
+                    st.altitude_lock_rejection_reason = "tracking_gap_or_invalid"
         # NO_NEW_BUT_FRESH: keep cmd_* and streaks; do not re-step PD; do not refresh watchdog.
         self._refresh_degraded_diagnostics(st, now)
 
@@ -1341,7 +1497,7 @@ class FlightCore:
             return self._decision(st, now, note=note)
 
         # --- Flight phases: absolute capture watchdog, with degraded-hover escape ---
-        if st.armed and st.post_arm_ok:
+        if st.armed and st.post_arm_ok and bool(getattr(cfg, "absolute_watchdog", False)):
             if st.last_usable_capture_t is None:
                 t_takeoff = st.takeoff_t0 if st.takeoff_t0 is not None else st.t0
                 if (now - t_takeoff) >= cfg.track_lost_s:
@@ -1367,8 +1523,11 @@ class FlightCore:
                         self._terminate(st, now, land_why, SafetyAction.LAND)
                         return self._decision(st, now, note=note)
                 else:
-                    self._terminate(st, now, abs_reason, SafetyAction.LAND)
-                    return self._decision(st, now)
+                    # Absolute capture stale: do NOT land for that alone — LOCAL (or
+                    # continued climb/hover without absolute) is an accepted mode.
+                    note = ((note + "; ") if note else "") + (
+                        abs_reason + "; continue without absolute"
+                    )
 
         if (
             st.armed
@@ -1411,20 +1570,16 @@ class FlightCore:
                     f"jump liftoff: image jump then visual degrade (climb cue, "
                     f"climb_t={st.t_climb:.2f}s)"
                 )
-            elif degrade:
+            elif degrade and not st.initial_climb_started:
                 if st.unconfirmed_degrade_t is None:
                     st.unconfirmed_degrade_t = now
                     note = (note or "") + "; unconfirmed takeoff visual degrade"
                 elif (now - st.unconfirmed_degrade_t) >= cfg.unconfirmed_takeoff_abort_s:
-                    st.t_safe_abort = now - st.t0
-                    self._terminate(
-                        st,
-                        now,
-                        f"unconfirmed takeoff abort after {cfg.unconfirmed_takeoff_abort_s:.2f}s "
-                        f"unreliable vision",
-                        SafetyAction.LAND,
+                    self._declare_vision_takeoff(st, cfg, now)
+                    note = ((note + "; ") if note else "") + (
+                        f"unreliable vision for {cfg.unconfirmed_takeoff_abort_s:.2f}s "
+                        f"→ takeoff executed, enter climb"
                     )
-                    return self._decision(st, now, note=note)
             elif new_valid and snap is not None and snap.state == TrackingState.TRACKING:
                 st.unconfirmed_degrade_t = None
 
@@ -1490,9 +1645,23 @@ class FlightCore:
                 note = ((note + "; ") if note else "") + rev_note
 
         st.alt_lock_candidate = False
-        if not st.alt_locked and st.lifted and st.stopping and new_valid:
+        # Absolute or local PD samples both count toward altitude lock.
+        alt_lock_meas = None
+        alt_lock_snap = snap
+        if new_valid and meas is not None:
+            alt_lock_meas = meas
+        elif (
+            local_meas is not None
+            and st.lifted
+            and st.stopping
+            and not st.sticks_hold_active
+            and self._meas_allows_stick_update(local_meas)
+        ):
+            alt_lock_meas = local_meas
+            alt_lock_snap = ev.new_snap if ev.new_snap is not None else snap
+        if not st.alt_locked and st.lifted and st.stopping and alt_lock_meas is not None:
             st.alt_lock_candidate = True
-            reject = self._altitude_lock_rejection(st, cfg, snap, meas)
+            reject = self._altitude_lock_rejection(st, cfg, alt_lock_snap, alt_lock_meas)
             st.altitude_lock_rejection_reason = reject
             if not reject:
                 st.alt_lock_meas_streak += 1
@@ -1517,23 +1686,6 @@ class FlightCore:
                     st.altitude_lock_rejection_reason = "tracking_gap_or_invalid"
                 st.alt_lock_candidate = bool(st.lifted and st.stopping and new_valid)
 
-        timeout_abs_fresh = False
-        if (
-            meas is not None
-            and kind
-            in (
-                MeasEventKind.NEW_VALID,
-                MeasEventKind.NO_NEW_BUT_FRESH,
-            )
-            and bool(getattr(meas, "valid", False))
-            and getattr(meas, "pose_mode", None) == PoseMode.ABSOLUTE
-            and bool(getattr(meas, "absolute_to_origin", False))
-        ):
-            if hasattr(meas, "usable_for_absolute_pd"):
-                timeout_abs_fresh = bool(meas.usable_for_absolute_pd(now, cfg.stale_ms))
-            else:
-                timeout_abs_fresh = True
-
         if (
             not st.alt_locked
             and st.lifted
@@ -1555,28 +1707,50 @@ class FlightCore:
             note = ((note + "; ") if note else "") + note_lock
         elif (
             not st.alt_locked
-            and st.lifted
             and st.stopping
             and st.phase == Phase.STOP_CLIMB
             and st.stop_climb_enter_t is not None
             and (now - float(st.stop_climb_enter_t)) >= float(STOP_CLIMB_Y_LOCK_TIMEOUT_S)
-            and timeout_abs_fresh
+            and (
+                st.lifted
+                # Unconfirmed climb: still off-baseline and vertically calm (not a sign-flip blip).
+                or (
+                    abs(float(st.obs_y)) >= float(cfg.y_climb_px)
+                    and abs(float(st.obs_vy)) <= float(cfg.vy_lock_thresh)
+                )
+            )
         ):
-            # Fallback: lock using a still-fresh absolute Y after STOP_CLIMB timeout.
-            # May reuse the previous iteration's measurement if it remains fresh — does NOT
-            # count as a new observation / streak sample. Never uses invalid or stale data.
+            # Fallback: lock Y after STOP_CLIMB timeout using last observed y.
+            # Does not require absolute / fresh vision — LOCAL/DEGRADED/stale still lock.
+            # Does not require the 20 px liftoff streak when a calm climb cue remains.
+            if not st.lifted:
+                st.lifted = True
+                st.lift_t = now
+                st.t_lift_evidence = now - st.t0
             used_cached = kind == MeasEventKind.NO_NEW_BUT_FRESH
-            age_ms = float(meas.age_ms(now)) if hasattr(meas, "age_ms") else float("nan")
-            fid_lock = int(getattr(meas, "frame_id", getattr(meas, "camera_frame_id", -1)) or -1)
-            st.y_lock_timeout_source = "cached" if used_cached else "new"
+            if meas is not None:
+                age_ms = float(meas.age_ms(now)) if hasattr(meas, "age_ms") else float("nan")
+                fid_lock = int(
+                    getattr(meas, "frame_id", getattr(meas, "camera_frame_id", -1)) or -1
+                )
+                st.y_lock_timeout_source = "cached" if used_cached else "new"
+            else:
+                age_ms = float("nan")
+                fid_lock = -1
+                st.y_lock_timeout_source = "obs"
             st.y_lock_timeout_meas_age_ms = age_ms
             st.y_lock_timeout_frame_id = fid_lock
+            reason = (
+                "stop_climb_timeout_cached"
+                if used_cached
+                else ("stop_climb_timeout_obs" if meas is None else "stop_climb_timeout")
+            )
             note_lock = self._establish_y_lock(
                 st,
                 cfg,
                 now,
                 y_target=float(st.obs_y),
-                reason="stop_climb_timeout_cached" if used_cached else "stop_climb_timeout",
+                reason=reason,
                 sample_note=(
                     f"STOP_CLIMB timeout fallback ({st.y_lock_timeout_source} "
                     f"age_ms={age_ms:.1f} frame_id={fid_lock})"
@@ -1641,6 +1815,33 @@ class FlightCore:
                             SafetyAction.LAND,
                         )
                         return self._decision(st, now)
+            # After a short settle in STOP_CLIMB, enable altitude PD and treat as lifted
+            # even if the |y|≥LIFT_PX streak never completed (common when absolute is lost).
+            if (
+                st.phase == Phase.STOP_CLIMB
+                and st.stop_climb_enter_t is not None
+                and (now - float(st.stop_climb_enter_t)) >= float(STOP_CLIMB_ENABLE_Y_S)
+                and (st.ignore_y or not st.lifted)
+            ):
+                enabled_y = bool(st.ignore_y)
+                st.ignore_y = False
+                if not st.lifted:
+                    st.lifted = True
+                    st.lift_t = now
+                    st.t_lift_evidence = now - st.t0
+                    st.stopping = True
+                    if st.hover_thr is None:
+                        st.hover_thr = cfg.float_thr
+                if enabled_y:
+                    # Avoid a derivative spike when y feedback first enables.
+                    self.ctrl.reset_motion()
+                    st.obs_vx = st.obs_vy = st.obs_vs = 0.0
+                    st.last_obs_capture_t = None
+                    st.last_obs_x = st.last_obs_y = st.last_obs_s = None
+                    self._prev_pd_capture = None
+                note = ((note + "; ") if note else "") + (
+                    f"STOP_CLIMB +{STOP_CLIMB_ENABLE_Y_S:.1f}s: enable y / liftoff assumed"
+                )
         elif st.armed and st.alt_locked and not st.degraded_hover_active:
             bad = self._set_phase(st, Phase.HOLD)
             if bad:
@@ -1663,8 +1864,61 @@ class FlightCore:
         )
 
     def _update_obs(self, st: FlightState, meas) -> None:
-        x, y, s = float(meas.x), float(meas.y), float(meas.s)
+        # Ambiguous axes (conf≈0) hold last observation so rates are not poisoned by zeros.
+        conf_x = float(getattr(meas, "conf_x", 1.0) or 0.0)
+        conf_y = float(getattr(meas, "conf_y", 1.0) or 0.0)
+        conf_s = float(getattr(meas, "conf_s", 1.0) or 0.0)
+        x = float(meas.x) if conf_x > 0.0 else (
+            float(st.last_obs_x) if st.last_obs_x is not None else float(meas.x)
+        )
+        y = float(meas.y) if conf_y > 0.0 else (
+            float(st.last_obs_y) if st.last_obs_y is not None else float(meas.y)
+        )
+        s = float(meas.s) if conf_s > 0.0 else (
+            float(st.last_obs_s) if st.last_obs_s is not None else float(meas.s)
+        )
+        # Accepted scale step >10% → abort (broken rematch/carry must not keep flying).
+        if (
+            conf_s > 0.0
+            and st.last_obs_s is not None
+            and float(st.last_obs_s) > 1e-6
+            and math.isfinite(float(s))
+            and float(s) > 1e-6
+        ):
+            prev_s = float(st.last_obs_s)
+            ratio = float(s) / prev_s
+            if abs(ratio - 1.0) > float(SCALE_JUMP_ABORT_FRAC) + 1e-12:
+                st.scale_jump_abort = True
+                st.scale_jump_abort_detail = (
+                    f"s {prev_s:.3f}->{float(s):.3f} "
+                    f"({100.0 * (ratio - 1.0):+.1f}%)"
+                )
         cap = float(meas.capture_t)
+        # Detect reference / estimator discontinuities — do not differentiate across them.
+        ref_id = int(getattr(meas, "reference_id", -1) or -1)
+        method = str(getattr(meas, "match_method", "") or "")
+        prev_ref = getattr(st, "_obs_prev_ref_id", None)
+        prev_method = getattr(st, "_obs_prev_method", None)
+        est_switch = bool(getattr(meas, "estimator_switch", False)) or (
+            prev_method is not None
+            and method
+            and (prev_method.startswith("lk_sim2") != method.startswith("lk_sim2"))
+        )
+        ref_disc = prev_ref is not None and ref_id >= 0 and int(prev_ref) != ref_id
+        discontinuity = bool(getattr(meas, "discontinuity", False)) or ref_disc or est_switch
+        try:
+            import drone_config as _dc_v
+
+            jump_px = float(getattr(_dc_v, "VISUAL_VX_JUMP_REJECT_PX", 40.0) or 40.0)
+        except Exception:
+            jump_px = 40.0
+        # Per-axis evidence capture times (held values must not refresh their own age).
+        if not hasattr(st, "x_evidence_capture_t"):
+            st.x_evidence_capture_t = None
+            st.y_evidence_capture_t = None
+            st.s_evidence_capture_t = None
+        vel_reject = ""
+        raw_vx = raw_vy = raw_vs = 0.0
         # Explicit None checks — 0.0 is a valid coordinate (P0.2).
         if (
             st.last_obs_capture_t is not None
@@ -1672,20 +1926,96 @@ class FlightCore:
             and st.last_obs_y is not None
             and st.last_obs_s is not None
             and cap > st.last_obs_capture_t
+            and not discontinuity
         ):
             dt = max(1e-3, cap - st.last_obs_capture_t)
-            raw_vx = (x - st.last_obs_x) / dt
-            raw_vy = (y - st.last_obs_y) / dt
-            raw_vs = (s - st.last_obs_s) / dt
-            st.obs_vx = 0.6 * st.obs_vx + 0.4 * raw_vx
-            st.obs_vy = 0.6 * st.obs_vy + 0.4 * raw_vy
-            st.obs_vs = 0.6 * st.obs_vs + 0.4 * raw_vs
+            if conf_x > 0.0:
+                dx = x - float(st.last_obs_x)
+                if abs(dx) > jump_px:
+                    vel_reject = f"vx_jump_|dx|={abs(dx):.1f}"
+                    raw_vx = 0.0
+                    # Treat as position correction, not velocity.
+                else:
+                    raw_vx = dx / dt
+                    st.obs_vx = 0.6 * st.obs_vx + 0.4 * raw_vx
+            if conf_y > 0.0:
+                dy = y - float(st.last_obs_y)
+                if abs(dy) > jump_px * 2.0:
+                    vel_reject = (vel_reject + "+vy_jump").strip("+")
+                    raw_vy = 0.0
+                else:
+                    raw_vy = dy / dt
+                    st.obs_vy = 0.6 * st.obs_vy + 0.4 * raw_vy
+            if conf_s > 0.0:
+                raw_vs = (s - float(st.last_obs_s)) / dt
+                st.obs_vs = 0.6 * st.obs_vs + 0.4 * raw_vs
+        elif discontinuity:
+            st.obs_vx = st.obs_vy = st.obs_vs = 0.0
+            vel_reject = vel_reject or (
+                "ref_discontinuity" if ref_disc else "estimator_switch"
+            )
         elif st.last_obs_capture_t is None:
             # First sample after gap/init — no derivative across unknown interval
             st.obs_vx = st.obs_vy = st.obs_vs = 0.0
-        st.last_obs_x, st.last_obs_y, st.last_obs_s = x, y, s
+        prev_cap_for_dt = st.last_obs_capture_t
+        if conf_x > 0.0:
+            st.last_obs_x = x
+            st.x_evidence_capture_t = cap
+        if conf_y > 0.0:
+            st.last_obs_y = y
+            st.y_evidence_capture_t = cap
+        if conf_s > 0.0:
+            st.last_obs_s = s
+            st.s_evidence_capture_t = cap
+        if st.last_obs_x is None:
+            st.last_obs_x = float(meas.x)
+        if st.last_obs_y is None:
+            st.last_obs_y = float(meas.y)
+        if st.last_obs_s is None:
+            st.last_obs_s = float(meas.s)
         st.last_obs_capture_t = cap
-        st.obs_x, st.obs_y, st.obs_s, st.obs_n = x, y, s, int(meas.n)
+        st._obs_prev_ref_id = ref_id
+        st._obs_prev_method = method
+        st.obs_x, st.obs_y, st.obs_s, st.obs_n = (
+            float(st.last_obs_x),
+            float(st.last_obs_y),
+            float(st.last_obs_s),
+            int(meas.n),
+        )
+        capture_dt_ms = (
+            1000.0 * max(0.0, cap - float(prev_cap_for_dt))
+            if prev_cap_for_dt is not None
+            else ""
+        )
+        # Diagnostics for CSV / replay (attached onto next cmd_info by runtime if present).
+        st._vel_diag = {
+            "raw_vx": float(raw_vx),
+            "raw_vy": float(raw_vy),
+            "filtered_vx": float(st.obs_vx),
+            "filtered_vy": float(st.obs_vy),
+            "velocity_source": "capture_dt",
+            "velocity_valid": int(not bool(vel_reject)),
+            "velocity_rejection_reason": vel_reject,
+            "reference_discontinuity": int(ref_disc),
+            "estimator_switch": int(est_switch),
+            "position_correction": int(bool(vel_reject) and "jump" in vel_reject),
+            "capture_dt_ms": capture_dt_ms,
+            "x_evidence_age_ms": (
+                1000.0 * max(0.0, cap - float(st.x_evidence_capture_t))
+                if st.x_evidence_capture_t is not None
+                else ""
+            ),
+            "y_evidence_age_ms": (
+                1000.0 * max(0.0, cap - float(st.y_evidence_capture_t))
+                if st.y_evidence_capture_t is not None
+                else ""
+            ),
+            "scale_evidence_age_ms": (
+                1000.0 * max(0.0, cap - float(st.s_evidence_capture_t))
+                if st.s_evidence_capture_t is not None
+                else ""
+            ),
+        }
 
     def _clear_close_state(self, st: FlightState) -> None:
         st.close_since = None
@@ -1848,6 +2178,8 @@ class FlightCore:
     def _apply_pd(
         self, st: FlightState, cfg: FlightConfig, meas, now: float, *, local_mode: bool = False
     ) -> None:
+        # local_mode kept for call-site compat; local uses the same PD path as absolute.
+        del local_mode
         # dt between PD updates from capture timestamps (not control-loop dt)
         prev_cap = getattr(self, "_prev_pd_capture", None)
         if prev_cap is not None and meas.capture_t > prev_cap:
@@ -1856,33 +2188,33 @@ class FlightCore:
             dt_meas = 0.05
         self._prev_pd_capture = float(meas.capture_t)
 
-        x_cmd = float(meas.x)
-        # Local reset is not a physical altitude reference — keep y ignored unless already locked.
-        ignore_y = st.ignore_y or (local_mode and cfg.local_ignore_y) or (local_mode and not st.alt_locked)
-        y_cmd = 0.0 if ignore_y else float(meas.y) - st.y_baseline
+        # Only command axes that have a clear observation (conf>0); others → 0 error.
+        conf_x = float(getattr(meas, "conf_x", 1.0) or 0.0)
+        conf_y = float(getattr(meas, "conf_y", 1.0) or 0.0)
+        conf_s = float(getattr(meas, "conf_s", 0.0) or 0.0)
+        x_cmd = float(meas.x) if conf_x > 0.0 else 0.0
+        if st.ignore_y or conf_y <= 0.0:
+            y_cmd = 0.0
+        else:
+            y_cmd = float(meas.y) - st.y_baseline
+        # When conf_s==0 (e.g. edge-normal fail), hold last trusted scale in the PD
+        # state so the scale-rate channel is not jerked by a synthetic s=1.
+        if conf_s > 0.0:
+            s_cmd = float(meas.s)
+        elif st.last_obs_s is not None:
+            s_cmd = float(st.last_obs_s)
+        else:
+            s_cmd = 1.0
         (roll, pitch, thr), info = self.ctrl.step(
             x_cmd,
             y_cmd,
-            float(meas.s),
+            s_cmd,
             dt_meas,
-            learn_trim=bool(cfg.persist_trim and st.confirmed_hover and st.alt_locked and not local_mode),
-            scale_weight=float(meas.conf_s),
+            learn_trim=bool(cfg.persist_trim and st.confirmed_hover and st.alt_locked),
+            scale_weight=conf_s,
+            frame_id=getattr(meas, "frame_id", None),
         )
-        if local_mode:
-            # Bounded local stabilization — PD remains free; tighten clamps only.
-            # Do not apply takeoff pitch-gain doubling (local coords are not climb phase).
-            lim = max(1, int(round(float(getattr(self.ctrl, "limit", 30)) * float(cfg.local_pd_limit_scale))))
-            st.roll_before_limit = int(roll)
-            st.roll_limit_mode = "local"
-            st.roll_limit_value = int(lim)
-            st.roll_saturated = abs(int(roll)) >= int(lim)
-            roll = int(max(-lim, min(lim, roll)))
-            bias = int(self.ctrl.pitch_bias)
-            pitch = int(max(-lim, min(lim, pitch - bias)) + bias)
-            info = dict(info)
-            info["local_mode"] = 1.0
-            info["local_limit"] = float(lim)
-        elif st.ignore_y:
+        if st.ignore_y:
             bias = int(self.ctrl.pitch_bias)
             pitch_corr = pitch - bias
             raw_roll = int(roll * cfg.takeoff_roll_gain)
@@ -1891,7 +2223,10 @@ class FlightCore:
             st.roll_limit_value = int(cfg.takeoff_roll_limit)
             st.roll_saturated = abs(int(raw_roll)) >= int(cfg.takeoff_roll_limit)
             roll = int(max(-cfg.takeoff_roll_limit, min(cfg.takeoff_roll_limit, raw_roll)))
-            pitch = int(max(-90, min(90, bias + pitch_corr * cfg.takeoff_pitch_gain)))
+            pitch_lim = int(getattr(self.ctrl, "pitch_limit", 72) or 72)
+            pitch = int(
+                max(-pitch_lim, min(pitch_lim, bias + pitch_corr * cfg.takeoff_pitch_gain))
+            )
             # Recompute attitude thr compensation from post-gain sticks (step() saw pre-gain pitch).
             roll_dem = abs(roll) / max(float(cfg.takeoff_roll_limit), 1.0)
             pitch_dem = abs(pitch - bias) / max(float(getattr(self.ctrl, "limit", 30)), 1.0)
@@ -1910,7 +2245,102 @@ class FlightCore:
             info["att_demand"] = att_demand
             info["att_yield"] = att_yield
         st.cmd_roll = int(roll)
-        st.cmd_pitch = int(pitch)
+        info = dict(info)
+        # Evidence ages for command expiration (capture-time based).
+        try:
+            import drone_config as _dc_e
+
+            expire_ms = float(getattr(_dc_e, "VISUAL_CMD_EXPIRE_MS", 350.0) or 350.0)
+        except Exception:
+            expire_ms = 350.0
+        cap_now = float(getattr(meas, "capture_t", now) or now)
+        s_age_ms = (
+            1000.0 * max(0.0, cap_now - float(st.s_evidence_capture_t))
+            if getattr(st, "s_evidence_capture_t", None) is not None
+            else 1e9
+        )
+        x_age_ms = (
+            1000.0 * max(0.0, cap_now - float(st.x_evidence_capture_t))
+            if getattr(st, "x_evidence_capture_t", None) is not None
+            else 1e9
+        )
+
+        if conf_s > 0.0:
+            st.cmd_pitch = int(pitch)
+            st.last_scale_pitch = int(pitch)
+            st._last_scale_pitch_cap = cap_now
+            info["pitch_held_no_scale"] = 0.0
+            info["pitch_expiration_reason"] = ""
+            info["pitch_feedback_weight"] = 1.0
+        else:
+            # Scale lost: hold last pitch only until evidence expires, then ease to bias.
+            bias = int(getattr(self.ctrl, "pitch_bias", 0) or 0)
+            if st.last_scale_pitch is not None and expire_ms > 0 and s_age_ms <= expire_ms:
+                # Linear fade of visual correction toward bias.
+                w = max(0.0, 1.0 - (s_age_ms / expire_ms))
+                held = int(st.last_scale_pitch)
+                st.cmd_pitch = int(round(bias + w * (held - bias)))
+                info["pitch_held_no_scale"] = 1.0
+                info["pitch_expiration_reason"] = "holding_scale_evidence"
+                info["pitch_feedback_weight"] = float(w)
+            elif st.last_scale_pitch is not None and expire_ms > 0:
+                st.cmd_pitch = bias
+                st.last_scale_pitch = None
+                info["pitch_held_no_scale"] = 0.0
+                info["pitch_expiration_reason"] = f"expired_scale_age_ms={s_age_ms:.0f}"
+                info["pitch_feedback_weight"] = 0.0
+            else:
+                st.cmd_pitch = bias if st.last_scale_pitch is None else int(st.last_scale_pitch)
+                info["pitch_held_no_scale"] = 1.0 if st.last_scale_pitch is not None else 0.0
+                info["pitch_expiration_reason"] = "hold_disabled_or_no_evidence"
+                info["pitch_feedback_weight"] = 1.0 if st.last_scale_pitch is not None else 0.0
+            info["pitch"] = float(st.cmd_pitch)
+            # Match thr_att to the pitch we actually command (not the discarded PD pitch).
+            bias = int(getattr(self.ctrl, "pitch_bias", 0) or 0)
+            roll_lim = float(
+                st.roll_limit_value
+                if st.roll_limit_value
+                else getattr(self.ctrl, "limit", 30)
+            )
+            pitch_lim = float(getattr(self.ctrl, "pitch_limit", 72) or 72)
+            roll_dem = abs(int(roll)) / max(roll_lim, 1.0)
+            pitch_dem = abs(int(st.cmd_pitch) - bias) / max(pitch_lim, 1.0)
+            att_demand = max(roll_dem, pitch_dem)
+            lo = float(getattr(self.ctrl, "att_priority_start", 0.25))
+            hi = float(getattr(self.ctrl, "att_priority_full", 0.80))
+            if att_demand <= lo or hi <= lo:
+                att_yield = 0.0
+            elif att_demand >= hi:
+                att_yield = 1.0
+            else:
+                att_yield = (att_demand - lo) / (hi - lo)
+            boost = float(getattr(self.ctrl, "att_thr_boost", cfg.att_thr_boost_max))
+            info["thr_att"] = boost * att_yield
+            info["att_demand"] = float(att_demand)
+            info["att_yield"] = float(att_yield)
+        # Expire unsupported roll when horizontal evidence is stale (conf_x==0 path
+        # already zeros x_cmd; also fade any residual after expire_ms).
+        if conf_x > 0.0:
+            info["roll_feedback_weight"] = 1.0
+            info["roll_expiration_reason"] = ""
+        elif expire_ms > 0 and x_age_ms > expire_ms:
+            st.cmd_roll = 0
+            info["roll"] = 0.0
+            info["roll_feedback_weight"] = 0.0
+            info["roll_expiration_reason"] = f"expired_x_age_ms={x_age_ms:.0f}"
+        else:
+            w = max(0.0, 1.0 - (x_age_ms / expire_ms)) if expire_ms > 0 else 1.0
+            st.cmd_roll = int(round(float(st.cmd_roll) * w))
+            info["roll"] = float(st.cmd_roll)
+            info["roll_feedback_weight"] = float(w)
+            info["roll_expiration_reason"] = "holding_x_evidence"
+        info["x_evidence_age_ms"] = float(x_age_ms) if x_age_ms < 1e8 else ""
+        info["scale_evidence_age_ms"] = float(s_age_ms) if s_age_ms < 1e8 else ""
+        info["command_source_per_axis"] = (
+            f"roll={'vision' if conf_x>0 else 'expire'};"
+            f"pitch={'vision' if conf_s>0 else 'expire'};"
+            f"thr=pd"
+        )
         # Split: altitude correction vs attitude compensation (core applies att in all post-climb phases).
         st.cmd_thr_pd = int(round(float(info.get("thr_alt", thr))))
         st.cmd_thr_att = int(round(max(0.0, float(info.get("thr_att", 0.0)))))
@@ -1951,7 +2381,10 @@ class FlightCore:
         st.cmd_thr_att = int(round(max(0.0, min(cfg.att_thr_boost_max, cfg.att_thr_boost_max * att_yield))))
         st.cmd_info = dict(
             thr_alt=0.0,
+            thr_alt_raw=0.0,
             thr_att=float(st.cmd_thr_att),
+            alt_cut_eligible=0.0,
+            alt_cut_allow=0.0,
             vs=float(st.rel_vs),
             vx=float(st.rel_vx),
             vy=float(st.rel_vy),
@@ -1960,6 +2393,36 @@ class FlightCore:
             pitch_from_vs=float(-cfg.rel_damp_kvs * st.rel_vs),
             relative_damping=1.0,
         )
+
+    def _post_takeoff_thr_guards(
+        self,
+        st: FlightState,
+        roll: int,
+        pitch: int,
+        thr: float,
+        *,
+        force_block_alt_cut: bool = False,
+    ) -> int:
+        """Outside takeoff: clamp thr to ±thr_*_after_takeoff; with attitude demand,
+        keep at least float/hover unless alt_cut_allow.
+
+        force_block_alt_cut: used while sticks are held — a frozen allow=1 must not keep
+        cutting thr under held pitch/roll (decisions 197–204 on 200731).
+        """
+        if not (st.armed and st.post_arm_ok and st.initial_climb_started):
+            return int(round(thr))
+        if st.phase in (Phase.TAKEOFF, Phase.TAKEOFF_WALL):
+            return int(round(thr))
+        cfg = self.cfg
+        thr = max(float(thr), float(cfg.thr_min_after_takeoff))
+        thr = min(thr, float(cfg.thr_max_after_takeoff))
+        allow = bool(float((st.cmd_info or {}).get("alt_cut_allow", 0.0) or 0.0))
+        if force_block_alt_cut:
+            allow = False
+        if (int(roll) != 0 or int(pitch) != 0) and not allow:
+            floor = float(st.hover_thr if st.hover_thr is not None else cfg.float_thr)
+            thr = max(thr, floor)
+        return int(round(thr))
 
     def _compute_applied(self, st: FlightState) -> Tuple[int, int, int]:
         """Final stick offsets from cached base PD + close_extra + phase thr (idempotent)."""
@@ -1970,6 +2433,16 @@ class FlightCore:
         if st.phase in (Phase.WAITING_FOR_REFERENCE, Phase.POST_ARM_VALIDATION) and not st.post_arm_ok:
             st.thr_phase_base = 0.0
             return 0, 0, 0
+        # Freeze last thr/pitch/roll while waiting for a valid current≠ref match.
+        if st.sticks_hold_active and self._stick_hold_applicable(st):
+            roll_h, pitch_h = int(st.held_roll), int(st.held_pitch)
+            # No PD while held → alt_cut toggle cannot advance; never privilege a
+            # frozen allow=1 thr cut under nonzero attitude demand.
+            thr_h = self._post_takeoff_thr_guards(
+                st, roll_h, pitch_h, float(st.held_thr), force_block_alt_cut=True
+            )
+            st.thr_phase_base = float(thr_h)
+            return roll_h, pitch_h, thr_h
 
         # Attitude from unchanged base PD cache (+ close_extra applied once here).
         # close_extra decays on relief; never keep a stale full brake after retreat.
@@ -2004,7 +2477,9 @@ class FlightCore:
         att = int(st.cmd_thr_att) if st.cmd_fresh else 0
         att = int(max(0, min(int(round(cfg.att_thr_boost_max)), att)))
 
-        # Phase base thr + optional altitude PD (HOLD) + attitude compensation (not climb_thr).
+        # Phase base thr + optional altitude PD + attitude compensation (not climb_thr).
+        # thr_alt (cmd_thr_pd) embeds alt_cut_allow: eligible lower-altitude cuts are
+        # always allowed (full thr-cut); thr_att still boosts for attitude demand.
         if st.phase == Phase.HOLD:
             base = float(st.hover_thr if st.hover_thr is not None else cfg.float_thr)
             alt = float(st.cmd_thr_pd) if st.cmd_fresh else 0.0
@@ -2012,16 +2487,24 @@ class FlightCore:
             thr = base + alt + float(att)
         elif st.phase == Phase.DEGRADED_HOVER:
             # Float throttle + LOCAL PD or RELATIVE damping; never climb_thr / TAKEOFF.
+            # Apply altitude PD whenever fresh (same as HOLD) — do not wait for alt_locked,
+            # or thr_alt / alt_cut_allow never reach the motors during pre-lock hover.
             base = float(st.hover_thr if st.hover_thr is not None else cfg.float_thr)
-            alt = float(st.cmd_thr_pd) if (st.cmd_fresh and st.alt_locked and st.local_tracking_active) else 0.0
+            alt = float(st.cmd_thr_pd) if (st.cmd_fresh and st.local_tracking_active) else 0.0
             st.thr_phase_base = base
             thr = base + alt + float(att)
         elif st.phase == Phase.STOP_CLIMB:
             base = float(st.hover_thr if st.hover_thr is not None else cfg.float_thr)
+            alt = float(st.cmd_thr_pd) if st.cmd_fresh else 0.0
             st.thr_phase_base = base
-            thr = base + float(att)
+            thr = base + alt + float(att)
         elif st.phase == Phase.COAST_CLIMB:
-            base = float(st.ramp)
+            # Thr-cut ramp only while attitude is idle. Nonzero pitch/roll uses the
+            # same float base as STOP_CLIMB so attitude demand is not under-powered.
+            if int(roll) != 0 or int(pitch) != 0:
+                base = float(st.hover_thr if st.hover_thr is not None else cfg.float_thr)
+            else:
+                base = float(st.ramp)
             st.thr_phase_base = base
             thr = base + float(att)
         elif st.phase in (Phase.TAKEOFF, Phase.TAKEOFF_WALL):
@@ -2041,7 +2524,12 @@ class FlightCore:
             st.thr_phase_base = 0.0
             thr = 0.0
 
-        thr = int(max(-127, min(127, round(thr))))
+        thr = self._post_takeoff_thr_guards(st, int(roll), int(pitch), thr)
+        thr = int(max(-127, min(127, thr)))
+        # While cutting throttle (thr < 0), keep lateral stick as-is (×1; was ×1.5).
+        if thr < 0 and int(roll) != 0:
+            roll = int(round(int(roll) * 1.0))
+            roll = int(max(-75, min(75, roll)))
         return int(roll), int(pitch), thr
 
     def _decision(
@@ -2056,11 +2544,23 @@ class FlightCore:
         self._refresh_local_elapsed(st, now)
         req_r, req_p, req_t = self._compute_applied(st)
         rb, pb, tb = 128 + req_r, 128 + req_p, 128 + req_t
+        # Snapshot last emitted sticks whenever we are not freezing them.
+        if not st.sticks_hold_active:
+            st.held_roll = int(req_r)
+            st.held_pitch = int(req_p)
+            st.held_thr = int(req_t)
 
         m_ok = st.meas_kind in (MeasEventKind.NEW_VALID, MeasEventKind.NO_NEW_BUT_FRESH)
         if st.local_tracking_active and st.cmd_fresh:
             m_ok = True  # visual OK for logging; absolute watchdog still uses last_usable_capture_t
         info = dict(st.cmd_info) if st.cmd_info else {}
+        # Publish post-thr-cut applied sticks (not raw PD) so UI/CSV consumers see
+        # the thr<0 roll path (×1, still ±75 clamp).
+        info["roll"] = float(req_r)
+        info["pitch"] = float(req_p)
+        info["thr"] = float(req_t)
+        info["sticks_hold_active"] = 1.0 if st.sticks_hold_active else 0.0
+        info["sticks_hold_reason"] = st.sticks_hold_reason
         info["vx"] = st.obs_vx
         info["vy"] = st.obs_vy
         info["obs_vx"] = st.obs_vx
@@ -2104,8 +2604,13 @@ class FlightCore:
         info["liftoff_confirmed"] = 1.0 if st.lifted else 0.0
         info["last_invalid_phase_transition"] = st.last_invalid_phase_transition
         info["thr_phase_base"] = float(st.thr_phase_base)
+        # Applied altitude PD (may be attitude-suppressed); raw is pre-suppress demand.
         info["thr_alt"] = float(st.cmd_thr_pd) if st.cmd_fresh else 0.0
+        if "thr_alt_raw" not in info:
+            info["thr_alt_raw"] = float(info["thr_alt"])
         info["thr_att"] = float(st.cmd_thr_att) if st.cmd_fresh else 0.0
+        info["alt_cut_eligible"] = float(info.get("alt_cut_eligible", 0.0) or 0.0)
+        info["alt_cut_allow"] = float(info.get("alt_cut_allow", 0.0) or 0.0)
         info["thr_final"] = float(req_t)
         info["s_pred"] = float(info.get("s_pred", st.obs_s))
         info["pitch_from_s"] = float(info.get("pitch_from_s", 0.0))
@@ -2169,6 +2674,12 @@ class FlightCore:
         info["accumulated_relative_displacement"] = float(st.accumulated_relative_displacement)
         info["accumulated_tracking_uncertainty"] = float(st.accumulated_tracking_uncertainty)
         info["landing_trigger_reason"] = st.landing_trigger_reason or (st.reason or "")
+        # Velocity / evidence freshness diagnostics from _update_obs.
+        vel_diag = getattr(st, "_vel_diag", None)
+        if isinstance(vel_diag, dict):
+            for k, v in vel_diag.items():
+                if k not in info or info.get(k) in ("", None):
+                    info[k] = v
 
         return TickDecision(
             phase=st.phase,

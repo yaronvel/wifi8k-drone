@@ -106,17 +106,55 @@ class YLockTimeoutCachedTests(unittest.TestCase):
         # Timeout path must not require the normal calm streak (≥4).
         self.assertLess(core.state.alt_lock_meas_streak, 4)
 
-    def test_stale_cached_absolute_does_not_lock(self):
+    def test_stale_or_non_absolute_still_locks_after_timeout(self):
+        """Timeout Y-lock no longer requires fresh absolute — stale/LOCAL also lock."""
         enter = 3.50
         core = _lifted_stop_climb(enter)
-        t_new = enter + 0.5
+        t_new = enter + 0.05
         s = _abs_snap(t_new, 10, y=100.0, frame_id=100)
         core.tick(t_new, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True))
-        # Far past stale_ms and past timeout — measurement age > 250ms.
-        t_late = t_new + 0.40
+        # Past the timeout; absolute sample is older than stale_ms — still lock on obs_y.
+        t_late = enter + STOP_CLIMB_Y_LOCK_TIMEOUT_S + 0.05
         d = core.tick(t_late, ExternalEvents(new_snap=None, latest_snap=s, worker_ok=True))
-        self.assertFalse(core.state.alt_locked)
-        self.assertNotEqual(core.state.meas_kind, MeasEventKind.NO_NEW_BUT_FRESH)
+        self.assertTrue(core.state.alt_locked, d.note)
+        self.assertAlmostEqual(core.state.y_baseline, 100.0, places=1)
+
+    def test_local_degraded_locks_after_timeout(self):
+        enter = 3.50
+        core = _lifted_stop_climb(enter)
+        t = enter + STOP_CLIMB_Y_LOCK_TIMEOUT_S + 0.05
+        m = Measurement(
+            valid=True,
+            x=5.0,
+            y=88.0,
+            s=1.05,
+            n=20,
+            inlier_count=20,
+            capture_t=float(t),
+            conf_track=0.8,
+            conf_s=0.0,
+            absolute_to_origin=False,
+            pose_mode=PoseMode.LOCAL,
+            measurement_id=50,
+            frame_id=250,
+            tracking_state=TrackingState.DEGRADED,
+        )
+        snap = TrackerSnapshot(
+            state=TrackingState.DEGRADED,
+            measurement=m,
+            last_valid=m,
+            consecutive_failures=0,
+            time_since_last_valid=0.0,
+            soft_rekeys=0,
+            hard_resets=0,
+            recovered_matches=0,
+            origin_ok=True,
+        )
+        d = core.tick(t, ExternalEvents(new_snap=snap, latest_snap=snap, worker_ok=True))
+        self.assertTrue(core.state.alt_locked, d.note)
+        self.assertEqual(core.state.y_lock_reason, "stop_climb_timeout")
+        self.assertAlmostEqual(core.state.y_baseline, 88.0, places=1)
+        self.assertEqual(core.state.phase, Phase.HOLD)
 
     def test_new_valid_after_timeout_still_locks(self):
         enter = 3.50
@@ -127,6 +165,49 @@ class YLockTimeoutCachedTests(unittest.TestCase):
         self.assertTrue(core.state.alt_locked, d.note)
         self.assertEqual(core.state.y_lock_timeout_source, "new")
         self.assertEqual(core.state.y_lock_reason, "stop_climb_timeout")
+
+    def test_timeout_locks_without_confirmed_liftoff(self):
+        """Climb cue only (|y| under LIFT_PX). After timeout, lock Y and enter HOLD."""
+        enter = 3.21
+        core = _lifted_stop_climb(enter)
+        core.state.lifted = False
+        core.state.lift_t = None
+        t = enter + STOP_CLIMB_Y_LOCK_TIMEOUT_S + 0.02
+        s = _abs_snap(t, 12, y=14.9, frame_id=200)
+        d = core.tick(t, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True))
+        self.assertTrue(core.state.alt_locked, d.note)
+        self.assertEqual(core.state.phase, Phase.HOLD)
+        self.assertEqual(core.state.y_lock_reason, "stop_climb_timeout")
+        self.assertAlmostEqual(core.state.y_baseline, 14.9, places=1)
+        self.assertTrue(core.state.lifted)
+        self.assertIsNone(d.reason)
+
+    def test_climb_cue_does_not_take_unconfirmed_abort(self):
+        """Once the climb cue has fired, a short vision loss must not abort before the Y lock."""
+        core = _lifted_stop_climb(3.21)
+        core.state.lifted = False
+        core.state.phase = Phase.COAST_CLIMB
+        core.state.initial_climb_started = True
+        lost = TrackerSnapshot(
+            state=TrackingState.LOST,
+            measurement=Measurement(
+                valid=False,
+                capture_t=3.30,
+                measurement_id=20,
+                pose_mode=PoseMode.UNKNOWN,
+                tracking_state=TrackingState.LOST,
+            ),
+            last_valid=None,
+            consecutive_failures=3,
+            time_since_last_valid=0.4,
+            soft_rekeys=0,
+            hard_resets=0,
+            recovered_matches=0,
+            origin_ok=True,
+        )
+        d = core.tick(3.70, ExternalEvents(new_snap=lost, latest_snap=lost, worker_ok=True))
+        self.assertIsNone(d.reason)
+        self.assertNotIn("unconfirmed", str(d.reason))
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ import wall_hover
 import ufo_fly
 
 
-EXPECTED_CSV_COLUMNS = 260
+EXPECTED_CSV_COLUMNS = 417  # thr_alt_raw + alt_cut_*
 
 
 def _header_fields_from_runtime() -> list:
@@ -50,9 +50,11 @@ def _header_fields_from_runtime() -> list:
     # Extract the log.writerow(( ... )) header near run start.
     start = src.find("log.writerow(")
     assert start > 0
-    chunk = src[start : start + 8000]
+    end = src.find("udp_path", start)
+    assert end > start
+    chunk = src[start:end]
     fields = []
-    for q in __import__("re").findall(r'"([^"]*)"', chunk.split("udp_path", 1)[0]):
+    for q in __import__("re").findall(r'"([^"]*)"', chunk):
         fields.extend(q.split())
     return fields
 
@@ -83,7 +85,10 @@ class _FakeDecision:
             "liftoff_confirmed": 0,
             "thr_phase_base": 0,
             "thr_alt": 0,
+            "thr_alt_raw": 0,
             "thr_att": 0,
+            "alt_cut_eligible": 0,
+            "alt_cut_allow": 0,
             "thr_final": 128,
             "vs_filt": 0,
             "s_pred": 1,
@@ -206,6 +211,7 @@ class LegacyVideo:
 class MockDrone:
     def __init__(self):
         self.lock = threading.Lock()
+        self.stop = threading.Event()
         self.sticks = dict(roll=128, pitch=128, thr=128, yaw=128)
         self.armed = False
         self.active = False
@@ -327,13 +333,19 @@ class LogRowCameraFixTests(unittest.TestCase):
             }
         )
         self.assertEqual(len(row), EXPECTED_CSV_COLUMNS)
-        self.assertEqual(row[-2], "DECODER_SNAPSHOT")
-        self.assertEqual(row[-1], 0)
+        fields = _header_fields_from_runtime()
+        self.assertEqual(row[fields.index("camera_interface_mode")], "DECODER_SNAPSHOT")
+        self.assertEqual(row[fields.index("camera_interface_error_count")], 0)
+        self.assertEqual(row[fields.index("preprocess")], "none")
+        self.assertEqual(row[fields.index("track_class")], "lost")
+        self.assertEqual(row[fields.index("n_detected")], 0)
+        self.assertEqual(row[fields.index("reference_age_ms")], "")
 
     def test_log_row_legacy_fallback(self):
         row = self._call_log_row({"camera_interface_mode": "LEGACY_FALLBACK"})
         self.assertEqual(len(row), EXPECTED_CSV_COLUMNS)
-        self.assertEqual(row[-2], "LEGACY_FALLBACK")
+        fields = _header_fields_from_runtime()
+        self.assertEqual(row[fields.index("camera_interface_mode")], "LEGACY_FALLBACK")
 
     def test_log_row_interface_error(self):
         row = self._call_log_row(
@@ -343,20 +355,23 @@ class LogRowCameraFixTests(unittest.TestCase):
             }
         )
         self.assertEqual(len(row), EXPECTED_CSV_COLUMNS)
-        self.assertEqual(row[-2], "INTERFACE_ERROR")
-        self.assertEqual(row[-1], 3)
+        fields = _header_fields_from_runtime()
+        self.assertEqual(row[fields.index("camera_interface_mode")], "INTERFACE_ERROR")
+        self.assertEqual(row[fields.index("camera_interface_error_count")], 3)
 
     def test_log_row_missing_cam_meta(self):
         row = self._call_log_row(None)
         self.assertEqual(len(row), EXPECTED_CSV_COLUMNS)
-        self.assertEqual(row[-2], "")
-        self.assertEqual(row[-1], 0)
+        fields = _header_fields_from_runtime()
+        self.assertEqual(row[fields.index("camera_interface_mode")], "")
+        self.assertEqual(row[fields.index("camera_interface_error_count")], 0)
 
     def test_log_row_empty_cam_meta(self):
         row = self._call_log_row({})
         self.assertEqual(len(row), EXPECTED_CSV_COLUMNS)
-        self.assertEqual(row[-2], "")
-        self.assertEqual(row[-1], 0)
+        fields = _header_fields_from_runtime()
+        self.assertEqual(row[fields.index("camera_interface_mode")], "")
+        self.assertEqual(row[fields.index("camera_interface_error_count")], 0)
 
     def test_ufo_fly_video_exposes_decoder_api(self):
         self.assertTrue(callable(getattr(ufo_fly.Video, "take_if_newer", None)))
@@ -409,6 +424,8 @@ class LogRowCameraFixTests(unittest.TestCase):
         th = threading.Thread(target=feeder, daemon=True)
         th.start()
         notes = []
+        # LAND keeps the control loop. Unblock the test once rows exist.
+        threading.Timer(6.0, drone.stop.set).start()
         try:
             reason, out_dir = run_control_loop(
                 drone=drone,

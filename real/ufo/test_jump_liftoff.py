@@ -10,7 +10,12 @@ from wall_hover_core import CONTROL_PERIOD_S, ExternalEvents, FlightConfig, Flig
 def _core():
     core = FlightCore(
         make_ctrl(),
-        FlightConfig(want_fly=True, unconfirmed_takeoff_abort_s=0.35, track_lost_s=1.0),
+        FlightConfig(
+            want_fly=True,
+            unconfirmed_takeoff_abort_s=0.35,
+            track_lost_s=1.0,
+            absolute_watchdog=True,
+        ),
     )
     core.begin(0.0)
     st = core.state
@@ -58,11 +63,10 @@ class TestJumpLiftoff(unittest.TestCase):
         self.assertTrue(st.jump_liftoff)
         self.assertTrue(st.initial_climb_started)
         self.assertTrue(any(e["event"] == "jump_liftoff" for e in st.flight_events))
-        self.assertIsNotNone(d)
-        self.assertNotIn("unconfirmed takeoff abort", d.reason)
-        self.assertIn("no usable absolute measurement", d.reason)
-        # Lands on the absolute watchdog (~1 s after the last absolute frame), not after 0.35 s.
-        self.assertGreaterEqual(t, 1.12 + 0.9)
+        # Absolute loss no longer auto-lands; climb continues without absolute.
+        self.assertIsNone(d)
+        self.assertIsNone(st.reason)
+        self.assertTrue(core._watchdog_expired(st, 1.12 + 1.0))
 
     def test_jump_liftoff_cuts_climb_throttle(self):
         def track(t):
@@ -91,8 +95,9 @@ class TestJumpLiftoff(unittest.TestCase):
         self.assertTrue(thr_after)
         self.assertTrue(all(v < cfg.climb_thr for v in thr_after), thr_after[:5])
 
-    def test_slow_drift_then_loss_still_aborts_early(self):
-        # 20261216-140227 drifted ~4 px/s on the ground; that must not count as liftoff.
+    def test_slow_drift_then_loss_starts_climb(self):
+        # 20261216-140227 drifted ~4 px/s. That is not a jump. Sustained vision
+        # loss is still the takeoff signal and enters climb instead of landing.
         def track(t):
             if t < 2.0:
                 return (4.0 * t, 0.0)
@@ -101,9 +106,12 @@ class TestJumpLiftoff(unittest.TestCase):
         core = _core()
         t, d = _fly(core, track, 4.0)
         self.assertFalse(core.state.jump_liftoff)
-        self.assertIsNotNone(d)
-        self.assertIn("unconfirmed takeoff abort", d.reason)
-        self.assertLess(t, 2.0 + 0.6)
+        self.assertTrue(core.state.initial_climb_started)
+        self.assertTrue(any(e["event"] == "vision_takeoff" for e in core.state.flight_events))
+        # Absolute loss no longer auto-lands; climb continues without absolute.
+        self.assertIsNone(d)
+        self.assertIsNone(core.state.reason)
+        self.assertTrue(core._watchdog_expired(core.state, 2.0 + 1.0))
 
     def test_jump_without_vision_loss_is_not_jump_liftoff(self):
         def track(t):

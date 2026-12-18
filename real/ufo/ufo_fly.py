@@ -126,6 +126,7 @@ class Drone:
         self.extra_flags = 0          # bits held in every stick packet (--holdflag)
         self.gl_air = False           # GL toggle state (see press)
         self.flag, self.flag_from, self.flag_until = 0, 0.0, 0.0   # a flag is held for a while, like the app
+        self.land_hold = False            # while set, every TX packet is LAND with centered sticks
         self.last_reply, self.reply = 0.0, ""
         self.ping_ms = None  # latest *successful* ICMP ping (ms); never cleared on timeout
         self.ping_ok_mono = None
@@ -337,8 +338,19 @@ class Drone:
             return
         self.press(TAKEOFF, secs)
 
+    def hold_land(self):
+        """Keep sending the LAND flag with centered sticks. The TX thread repeats it until cleared."""
+        with self.lock:
+            self.land_hold = True
+            self.active = True
+            self.gl_air = False
+            now = time.time()
+            self.flag, self.flag_from, self.flag_until = LAND, now, now + 10.0
+            self.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
+
     def emergency(self):
         with self.lock:
+            self.land_hold = False
             self.gl_air = False
             self.active = True
             self.flag, self.flag_from, self.flag_until = EMERG, time.time(), time.time() + 1.5
@@ -351,6 +363,11 @@ class Drone:
         while not self.stop.is_set():
             with self.lock:
                 now = time.time()
+                if self.land_hold:
+                    self.active = True
+                    self.gl_air = False
+                    self.flag, self.flag_from, self.flag_until = LAND, now, now + 10.0
+                    self.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
                 flag = self.flag if self.flag_from <= now < self.flag_until else 0
                 if not flag and self.flag == CALIB and now >= self.flag_until and self.calibrating:
                     self.active, self.flag, self.calibrating = False, 0, False     # calibration done -> standby

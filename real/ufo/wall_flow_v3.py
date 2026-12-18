@@ -27,11 +27,23 @@ def wide_search(a, b):
     return points[:, 0].copy(), points[:, 1].copy()
 
 
-def track(a, b, wide):
+def track(a, b, wide, detect=None, mask=None):
+    """LK from a onto b.
+
+    detect: image used only for goodFeaturesToTrack. None detects on a, which is
+    the baseline. Lucas-Kanade always runs on a and b.
+    mask: optional detection mask. None keeps the original detector call.
+    """
+    track.last_stats = {"detected": 0, "tracked": 0, "fb_median": None}
     if wide:
         p, guess = wide_search(a, b)
     else:
-        p, guess = cv.goodFeaturesToTrack(a, 300, .01, 10, blockSize=5), None
+        src = a if detect is None else detect
+        if mask is None:
+            p = cv.goodFeaturesToTrack(src, 300, .01, 10, blockSize=5)
+        else:
+            p = cv.goodFeaturesToTrack(src, 300, .01, 10, blockSize=5, mask=mask)
+        guess = None
     if p is None or len(p) < 6:
         return None
     p = p.reshape(-1, 2)
@@ -39,13 +51,22 @@ def track(a, b, wide):
                 flags=cv.OPTFLOW_USE_INITIAL_FLOW if wide else 0)
     q, ok, _ = cv.calcOpticalFlowPyrLK(a, b, p, guess, **opts)
     back, rev, _ = cv.calcOpticalFlowPyrLK(b, a, q, p.copy() if wide else None, **opts)
+    fb = np.linalg.norm(back - p, axis=1)
     keep = (ok & rev).ravel().astype(bool)
-    keep &= np.linalg.norm(back-p, axis=1) < 1.5
+    keep &= fb < 1.5
     keep &= ((q >= 0) & (q < a.shape[::-1])).all(axis=1)
     x, y = p[keep], q[keep]
+    track.last_stats = {
+        "detected": int(len(p)),
+        "tracked": int(keep.sum()),
+        "fb_median": float(np.median(fb[keep])) if keep.any() else None,
+    }
     if len(x) < max(6, .2*len(p)):
         return None
     return x, y
+
+
+track.last_stats = {"detected": 0, "tracked": 0, "fb_median": None}
 
 
 def similarity(x, y):
@@ -54,9 +75,10 @@ def similarity(x, y):
     return np.vdot(a@z, b@z) / max(1e-9, np.sum(a*a))
 
 
-def fit(a, b):
+def fit(a, b, detect=None, mask=None):
     for wide in (False, True):
-        pair = track(a, b, wide)
+        # Wide search is template matching. The detection/flow split applies to LK only.
+        pair = track(a, b, wide, detect=None if wide else detect, mask=None if wide else mask)
         if pair is None:
             continue
         p, q = pair

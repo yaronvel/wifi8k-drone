@@ -32,7 +32,7 @@ class _NullCtrl:
         self.prev = None
         self.vel[:] = 0.0
 
-    def step(self, x, y, s, dt, learn_trim=False, scale_weight=1.0):
+    def step(self, x, y, s, dt, learn_trim=False, scale_weight=1.0, frame_id=None):
         roll = int(max(-30, min(30, round(0.1 * x))))
         pitch = int(max(-30, min(30, round(0.1 * y))))
         thr = int(max(-20, min(20, round(-0.05 * y))))
@@ -134,7 +134,10 @@ def _unknown(t, mid):
 
 
 def _lifted_core(**cfg_kw):
-    core = FlightCore(_NullCtrl(), FlightConfig(want_fly=True, track_lost_s=1.0, **cfg_kw))
+    core = FlightCore(
+        _NullCtrl(),
+        FlightConfig(want_fly=True, track_lost_s=1.0, absolute_watchdog=True, **cfg_kw),
+    )
     core.begin(0.0)
     st = core.state
     st.origin_locked = st.armed = st.post_arm_ok = True
@@ -200,41 +203,41 @@ class DegradedHoverEntryExitTests(unittest.TestCase):
                 break
         self.assertTrue(entered)
 
-    def test_no_degraded_without_reliable_visual_lands(self):
+    def test_no_degraded_without_reliable_visual_continues(self):
+        """Absolute timeout without LOCAL/REL no longer auto-lands."""
         core = _lifted_core()
         s0 = _abs(0.0, 1)
         core.tick(0.0, ExternalEvents(new_snap=s0, latest_snap=s0, worker_ok=True))
-        landed = False
+        saw_abs_timeout = False
         for i in range(1, 80):
             now = i * CONTROL_PERIOD_S
             s = _unknown(now, 100 + i)
             d = core.tick(now, ExternalEvents(new_snap=s, latest_snap=s, worker_ok=True))
-            if d.reason:
-                landed = True
-                self.assertEqual(d.safety, SafetyAction.LAND)
-                self.assertIn("no usable absolute measurement", d.reason)
+            if core._watchdog_expired(core.state, now):
+                saw_abs_timeout = True
+                self.assertFalse(d.reason)
                 self.assertFalse(core.state.degraded_hover_active)
                 break
-        self.assertTrue(landed)
+        self.assertTrue(saw_abs_timeout)
 
-    def test_stale_relative_rejected_for_entry(self):
+    def test_stale_relative_rejected_for_entry_continues(self):
         core = _lifted_core(degraded_min_streak=2)
         s0 = _abs(0.0, 1)
         core.tick(0.0, ExternalEvents(new_snap=s0, latest_snap=s0, worker_ok=True))
-        # One fresh relative, then only stale/duplicate — must LAND at abs timeout.
+        # One fresh relative, then only stale/duplicate — no degraded entry, no land.
         s1 = _rel(0.05, 2, x=1.0)
         core.tick(0.05, ExternalEvents(new_snap=s1, latest_snap=s1, worker_ok=True))
-        landed = False
+        saw_abs_timeout = False
         for i in range(2, 80):
             now = i * 0.05
             # Re-publish same stale relative snap (no new capture).
             d = core.tick(now, ExternalEvents(new_snap=None, latest_snap=s1, worker_ok=True))
-            if d.reason:
-                landed = True
-                self.assertIn("no usable absolute", d.reason)
+            if core._watchdog_expired(core.state, now):
+                saw_abs_timeout = True
+                self.assertFalse(d.reason)
                 self.assertFalse(core.state.degraded_hover_active)
                 break
-        self.assertTrue(landed)
+        self.assertTrue(saw_abs_timeout)
 
     def test_absolute_recovery_exits_degraded(self):
         core = _lifted_core()

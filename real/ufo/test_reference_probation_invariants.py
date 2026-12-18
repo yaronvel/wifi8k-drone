@@ -148,7 +148,8 @@ class ReferenceProbationInvariantTests(unittest.TestCase):
         ids = [r.frame_id for r in self.tr._linked_history_candidates()]
         self.assertNotIn(69, ids)
 
-    def test_04_one_validation_insufficient_for_promotion(self):
+    def test_04_soft_rekey_promotion_disabled(self):
+        """Soft-rekey cannot promote a never-primary frame (644-style)."""
         gray = cv2.cvtColor(_gray_frame(30), cv2.COLOR_BGR2GRAY)
         primary_before = self.tr.current_ref_id
         self.tr.soft_candidate = SoftRekeyCandidate(
@@ -162,40 +163,35 @@ class ReferenceProbationInvariantTests(unittest.TestCase):
             coverage=0.3,
             reproj=1.0,
             conf_track=0.9,
-            nomination_reason="unit_test",
-            validation_streak=1,
+            nomination_reason="soft_rekey_large_motion",
+            validation_streak=SOFT_REKEY_VALIDATION_STREAK,
             last_validation_fid=31,
         )
         self.tr._promote_soft_candidate(step_u=0.05)
         self.assertEqual(self.tr.current_ref_id, primary_before)
-        self.assertIsNotNone(self.tr.soft_candidate)
-        self.assertEqual(self.tr.soft_candidate.validation_streak, 1)
+        self.assertIsNone(self.tr.soft_candidate)
+        self.assertEqual(self.tr.reference_accept_or_reject_reason, "soft_rekey_disabled")
 
-    def test_05_two_distinct_validations_allow_promotion(self):
+    def test_05_current_frame_mint_archives_and_preserves_origin(self):
         gray = cv2.cvtColor(_gray_frame(40), cv2.COLOR_BGR2GRAY)
         origin_id = self.tr.origin_id
-        self.tr.soft_candidate = SoftRekeyCandidate(
+        prev_id = int(self.tr.current_ref_id)
+        self.tr.allow_ref_archive = True
+        self.tr.last_valid = mock.Mock(valid=True, x=4.0, y=0.0, s=1.05, pose_mode=None)
+        composed = SimilarityPose(4.0, 0.0, 1.0, 0.0)
+        self.tr._mint_current_frame_as_ref(
+            gray=gray,
             frame_id=40,
             capture_t=1.0,
-            gray=gray,
-            pose_to_origin=SimilarityPose(4.0, 0.0, 1.0, 0.0),
-            sharpness=200.0,
-            feature_count=50,
-            inliers=40,
-            coverage=0.3,
-            reproj=1.0,
-            conf_track=0.9,
-            nomination_reason="unit_test",
-            validation_streak=SOFT_REKEY_VALIDATION_STREAK,
-            last_validation_fid=42,
+            pose_to_origin=composed,
+            reason="current_frame_ref_scale_loss_40",
+            as_absolute=True,
         )
-        self.tr._promote_soft_candidate(step_u=0.05)
         self.assertEqual(self.tr.current_ref_id, 40)
         self.assertEqual(self.tr.current_ref_status, ReferenceStatus.PROVEN)
-        self.assertEqual(self.tr.backup_ref_id, origin_id)
-        self.assertEqual(self.tr.backup_ref_status, ReferenceStatus.PROVEN)
-        self.assertEqual(self.tr.origin_id, origin_id)  # coordinate system preserved
-        self.assertIsNone(self.tr.soft_candidate)
+        self.assertEqual(self.tr.origin_id, origin_id)
+        self.assertTrue(any(a.frame_id == prev_id for a in self.tr.archived_refs))
+        self.assertAlmostEqual(self.tr.absolute_scale_seed, 1.05, places=5)
 
     def test_06_reprocessing_same_frame_cannot_advance_probation(self):
         gray = cv2.cvtColor(_gray_frame(50), cv2.COLOR_BGR2GRAY)
@@ -347,33 +343,26 @@ class ReferenceProbationInvariantTests(unittest.TestCase):
         self.assertEqual(self.tr.diag_soft_candidates_rejected, rejected_before)
         self.assertEqual(self.tr.candidate_rejection_reason, "")
 
-    def test_11_primary_promotion_preserves_origin_coordinate_system(self):
+    def test_11_current_frame_mint_preserves_origin_coordinate_system(self):
         origin_id = self.tr.origin_id
-        origin_pose = SimilarityPose()
         gray = cv2.cvtColor(_gray_frame(80), cv2.COLOR_BGR2GRAY)
         composed = SimilarityPose(8.0, -2.0, 1.02, 0.01)
-        self.tr.soft_candidate = SoftRekeyCandidate(
+        self.tr.allow_ref_archive = True
+        self.tr.last_valid = mock.Mock(valid=True, x=8.0, y=-2.0, s=1.086, pose_mode=None)
+        self.tr._mint_current_frame_as_ref(
+            gray=gray,
             frame_id=80,
             capture_t=3.0,
-            gray=gray,
             pose_to_origin=composed,
-            sharpness=200.0,
-            feature_count=50,
-            inliers=40,
-            coverage=0.3,
-            reproj=1.0,
-            conf_track=0.9,
-            nomination_reason="unit_test",
-            validation_streak=SOFT_REKEY_VALIDATION_STREAK,
-            last_validation_fid=82,
+            reason="current_frame_ref_scale_loss_80",
+            as_absolute=True,
         )
-        self.tr._promote_soft_candidate(step_u=0.05)
         self.assertEqual(self.tr.origin_id, origin_id)
         self.assertEqual(self.tr.current_ref_id, 80)
-        # Pose to origin is the candidate's composed pose — not identity reset.
         self.assertAlmostEqual(self.tr.pose_to_origin.tx, composed.tx, places=5)
         self.assertAlmostEqual(self.tr.pose_to_origin.ty, composed.ty, places=5)
-        # Origin lock still marks the original generation identity.
+        self.assertAlmostEqual(self.tr.pose_to_origin.scale, composed.scale, places=5)
+        self.assertAlmostEqual(self.tr.absolute_scale_seed, 1.086, places=5)
         self.assertTrue(self.tr.origin_ok)
         self.assertEqual(self.tr.origin_id, 1)
 

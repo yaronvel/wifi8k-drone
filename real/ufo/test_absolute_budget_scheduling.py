@@ -35,10 +35,11 @@ class AbsoluteBudgetSchedulingTests(unittest.TestCase):
         t0 = _time.monotonic()
         ok, _, _ = tr.lock_origin(_bgr(1), t0)
         self.assertTrue(ok)
-        # Force recovery scheduling so the old bug path (seeking_local + wide skip → abs skip) applies.
+        # Recovery scheduling without force_immediate (that path skips old absolute on purpose).
+        # Struggle + local seek still leaves budget for absolute LK/reloc after local attempt.
         tr.last_absolute_capture_t = t0
-        tr.force_immediate_local = True
-        tr.immediate_local_reason = "unit"
+        tr.linked_to_origin = False
+        tr.consecutive_failures = 1
         # Heavily shifted frame so current_lk fails and reloc is needed.
         shifted = np.roll(_bgr(1), shift=40, axis=1)
         cap = _time.monotonic()

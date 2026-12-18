@@ -153,13 +153,31 @@ def _frames_dir_for(run: Dict[str, Any], csv_rel: str) -> Tuple[str, str]:
     return "", ""
 
 
+# Arming stick offsets (absolute 0, 255, 128). Rows before the first other throttle
+# are the motor-arm gesture, not the flight.
+_ARMING_THR = {0, 127, -128}
+
+
+def omit_until_flight_thr(rows: List[dict]) -> List[dict]:
+    """Drop the leading rows whose thr is still an arming value (0, 127, or -128)."""
+    for i, r in enumerate(rows):
+        thr = _num(r.get("thr") if isinstance(r, dict) else None)
+        if thr is None:
+            continue
+        if int(round(thr)) not in _ARMING_THR:
+            return rows[i:]
+    return rows
+
+
 def data(run) -> Dict[str, Any]:
     """-> {rows, frames_dir, refs, primary_refs, candidate_refs, backup_refs}."""
     csv_rel = run["csv"]
     csv_path = resolve_csv(csv_rel)
     if not csv_path:
         raise FileNotFoundError(csv_rel)
-    rows = list(csv.DictReader(open(csv_path, encoding="utf-8", errors="replace")))
+    rows = omit_until_flight_thr(
+        list(csv.DictReader(open(csv_path, encoding="utf-8", errors="replace")))
+    )
     fdir_abs, frames_dir = _frames_dir_for(run, csv_rel)
     files = sorted(os.listdir(fdir_abs)) if fdir_abs else []
     names, times, by_id = _parse_frame_files(files)
@@ -228,6 +246,10 @@ def data(run) -> Dict[str, Any]:
                 tracking_state=r.get("tracking_state"),
                 match_method=r.get("match_method"),
                 inlier_count=r.get("inlier_count"),
+                n_detected=r.get("n_detected"),
+                track_class=r.get("track_class"),
+                preprocess=r.get("preprocess"),
+                landing_trigger_reason=r.get("landing_trigger_reason"),
                 reason_for_reference_change=r.get("reference_change_reason")
                 or r.get("reason_for_reference_change"),
                 reference_age_ms=r.get("reference_age_ms"),
@@ -236,7 +258,7 @@ def data(run) -> Dict[str, Any]:
                 time_since_usable_visual_ms=r.get("time_since_usable_visual_ms"),
                 liftoff_confirmed=r.get("liftoff_confirmed"),
                 yaw=r.get("yaw"),
-                ref_age_ms=r.get("reference_age_ms"),
+                ref_age_ms=r.get("reference_age_ms") or r.get("selected_reference_age_ms"),
                 ref_reason=r.get("reference_change_reason")
                 or r.get("reason_for_reference_change"),
                 state=r.get("tracking_state"),
@@ -247,9 +269,18 @@ def data(run) -> Dict[str, Any]:
                 x=r.get("x"),
                 y=r.get("y"),
                 s=r.get("s"),
-                roll=r.get("roll"),
-                pitch=r.get("pitch"),
-                thr=r.get("thr"),
+                # Prefer requested_* (post thr<0 roll boost) when present.
+                roll=r.get("requested_roll") if r.get("requested_roll") not in (None, "") else r.get("roll"),
+                pitch=r.get("requested_pitch") if r.get("requested_pitch") not in (None, "") else r.get("pitch"),
+                thr=r.get("requested_throttle") if r.get("requested_throttle") not in (None, "") else r.get("thr"),
+                requested_roll=r.get("requested_roll"),
+                requested_pitch=r.get("requested_pitch"),
+                requested_throttle=r.get("requested_throttle"),
+                thr_alt=r.get("thr_alt"),
+                thr_alt_raw=r.get("thr_alt_raw"),
+                thr_att=r.get("thr_att"),
+                alt_cut_eligible=r.get("alt_cut_eligible"),
+                alt_cut_allow=r.get("alt_cut_allow"),
                 state_reason=r.get("reason_for_state_transition"),
                 frame=fr,
                 capture_t=round(float(cap or 0.0), 3),
@@ -258,8 +289,37 @@ def data(run) -> Dict[str, Any]:
                 candidate_ref=r.get("candidate_reference_id", ""),
                 backup_ref=r.get("backup_reference_id", ""),
                 reference_used=r.get("reference_used_for_measurement", rid),
+                ecc_eligible_cells=r.get("ecc_eligible_cells"),
+                ecc_supporting_cells=r.get("ecc_supporting_cells"),
+                ecc_required_cells=r.get("ecc_required_cells"),
+                ecc_support_ratio=r.get("ecc_support_ratio"),
+                ecc_flat_cells=r.get("ecc_flat_cells"),
+                ecc_oob_cells=r.get("ecc_oob_cells"),
+                ecc_disagreeing_cells=r.get("ecc_disagreeing_cells"),
+                ecc_supporting_rows=r.get("ecc_supporting_rows"),
+                ecc_supporting_columns=r.get("ecc_supporting_columns"),
+                ecc_cc=r.get("ecc_cc"),
+                ecc_dx=r.get("ecc_dx"),
+                ecc_dy=r.get("ecc_dy"),
+                ecc_reject_reason=r.get("ecc_reject_reason"),
+                reference_sharpness=r.get("reference_sharpness"),
+                candidate_sharpness=r.get("candidate_sharpness"),
+                reference_quality_tier=r.get("reference_quality_tier"),
+                reference_acceptance_or_rejection_reason=r.get(
+                    "reference_acceptance_or_rejection_reason"
+                ),
             )
         )
+        # Pass through joint / gradient diagnostic columns for the decisions viewer.
+        row_out = out[-1]
+        for k, v in r.items():
+            if (
+                k.startswith("joint_")
+                or k.startswith("gradient_")
+                or k.startswith("edge_normal_")
+                or k == "scale_source"
+            ):
+                row_out[k] = v
 
     for rid, fr in legacy_first.items():
         if rid not in refs or refs[rid] is None:
