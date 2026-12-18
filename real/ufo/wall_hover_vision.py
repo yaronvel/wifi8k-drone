@@ -4435,6 +4435,7 @@ class ReferenceTracker:
 class LatestFrameQueue:
     def __init__(self):
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
         self._item: Optional[Tuple[int, float, np.ndarray, Optional[int]]] = None
         self._seq = 0
         self.dropped = 0
@@ -4446,18 +4447,25 @@ class LatestFrameQueue:
         *,
         camera_frame_id: Optional[int] = None,
     ) -> int:
-        with self._lock:
+        with self._cv:
             if self._item is not None:
                 self.dropped += 1
             self._seq += 1
             self._item = (self._seq, capture_t, frame.copy(), camera_frame_id)
+            self._cv.notify()
             return self._seq
 
-    def take(self) -> Optional[Tuple[int, float, np.ndarray, Optional[int]]]:
-        with self._lock:
+    def take(self, timeout: float = 0.0) -> Optional[Tuple[int, float, np.ndarray, Optional[int]]]:
+        with self._cv:
+            if self._item is None and timeout > 0.0:
+                self._cv.wait(timeout=float(timeout))
             item = self._item
             self._item = None
             return item
+
+    def wake(self) -> None:
+        with self._cv:
+            self._cv.notify_all()
 
     def drain_dropped(self) -> int:
         with self._lock:
@@ -4486,6 +4494,10 @@ class VisionWorker:
     def stop(self, join_timeout: float = 0.05) -> None:
         """Signal stop; do not block landing on a long join."""
         self._stop.set()
+        try:
+            self.queue.wake()
+        except Exception:
+            pass
         self._thread.join(timeout=join_timeout)
 
     def submit(
@@ -4554,9 +4566,8 @@ class VisionWorker:
     def _loop(self) -> None:
         try:
             while not self._stop.is_set():
-                item = self.queue.take()
+                item = self.queue.take(timeout=0.05)
                 if item is None:
-                    time.sleep(0.001)
                     continue
                 _seq, capture_t, frame, cam_id = item
                 self.frames_consumed += 1
