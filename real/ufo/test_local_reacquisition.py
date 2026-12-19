@@ -257,6 +257,72 @@ class LocalReacquisitionTests(unittest.TestCase):
         self.assertFalse(self.tr.local_reacquisition_started)
         self.assertEqual(self.tr.local_pose_to_anchor.tx, 0.0)
 
+    def _edge_hold_hit(self, *, conf_x, conf_y, conf_s=0.9):
+        return {
+            "x": 0.0,
+            "y": 0.0,
+            "s": 1.02,
+            "raw_s": 1.02,
+            "n": 0,
+            "method": "edge_scale_hold+edge_normal_async",
+            "coverage": 0.0,
+            "reproj": 0.0,
+            "conf_x": float(conf_x),
+            "conf_y": float(conf_y),
+            "conf_s": float(conf_s),
+            "conf_track": 0.3,
+            "pose": SimilarityPose(0.0, 0.0, 1.02, 0.0),
+            "scale_available": True,
+            "scale_valid": True,
+            "dx_valid": False,
+            "dy_valid": False,
+            "edge_normal_diag": {
+                "edge_normal_used": 1,
+                "scale_source": "edge_normal_async",
+            },
+        }
+
+    def test_xy_fail_with_live_edge_scale_acquires_new_ref(self):
+        """Consecutive edge scale must not keep a local ref after XY tracking fails."""
+        self.tr.allow_local_acquisition = True
+        self.tr.linked_to_origin = False
+        self.tr._set_local_seed(4.0, -3.0, 1.10, carry=True)
+        self.tr._remember_local_pub(4.0, -3.0, 1.10)
+        self.tr._match_local_ref = lambda *a, **k: (None, 1)
+        self.tr._local_hit_ok = lambda hit, **_kw: (False, "matching_failed", None, None)
+        self.tr.matcher._last_match_fail_reason = "joint_timeout_during_search"
+        self.tr._harvest_edge_scale_after_lk_fail = (
+            lambda *a, **k: self._edge_hold_hit(conf_x=0.0, conf_y=0.0)
+        )
+        refs = []
+        for i, fid in enumerate((51, 52, 53)):
+            snap = self.tr.process_frame(_bgr(7 + i), 1.05 + 0.04 * i, camera_frame_id=fid)
+            refs.append(int(snap.measurement.reference_id))
+            self.assertGreater(float(snap.measurement.conf_s), 0.0)
+            self.assertEqual(float(snap.measurement.conf_x), 0.0)
+            self.assertEqual(float(snap.measurement.conf_y), 0.0)
+        self.assertEqual(refs[0], 50)
+        self.assertEqual(refs[1], 50)
+        self.assertEqual(refs[2], 53)
+        self.assertEqual(self.tr.local_ref_id, 53)
+        self.assertTrue(self.tr.local_active)
+        self.assertIn("current_frame_ref_xy_fail_53", self.tr.ref_change_reason)
+
+    def test_edge_hold_with_xy_confidence_keeps_local_ref(self):
+        self.tr.allow_local_acquisition = True
+        self.tr.linked_to_origin = False
+        self.tr._match_local_ref = lambda *a, **k: (None, 1)
+        self.tr._local_hit_ok = lambda hit, **_kw: (False, "matching_failed", None, None)
+        self.tr._harvest_edge_scale_after_lk_fail = (
+            lambda *a, **k: self._edge_hold_hit(conf_x=0.4, conf_y=0.35)
+        )
+        for i, fid in enumerate((51, 52, 53)):
+            snap = self.tr.process_frame(_bgr(7 + i), 1.05 + 0.04 * i, camera_frame_id=fid)
+            self.assertEqual(int(snap.measurement.reference_id), 50)
+        self.assertEqual(self.tr.local_ref_id, 50)
+        self.assertTrue(self.tr.local_active)
+        self.assertEqual(self.tr.local_consecutive_failures, 0)
+
     def test_local_match_failure_does_not_fall_back_to_old_absolute(self):
         """Sticky local: failed local match must keep reporting the local ref, not origin."""
         origin_id = int(self.tr.current_ref_id)

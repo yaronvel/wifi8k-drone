@@ -292,8 +292,7 @@ def explain(reason: str, rows: list[dict], status: str) -> str:
     if status == "land_hold":
         bits.append(
             "The control loop is still in the landing hold: it keeps sending LAND until Stop is pressed, "
-            "and it stops appending CSV rows after that decision. The black-box file therefore ends on the last pre-land tick "
-            "unless the safety log row was flushed."
+            "and it keeps appending land-phase CSV rows while that hold continues."
         )
     elif status == "ended":
         bits.append("The control loop has exited.")

@@ -406,7 +406,7 @@ def load_results_journals():
                 continue
             rid = m.group(1)
             when = time.strftime("%Y-%m-%d %H:%M:%S", time.strptime(rid[:15], "%Y%m%d-%H%M%S"))
-            r = dict(id=rid, when=when, program=rid.split("-")[2], commit="", label=rid,
+            r = dict(id=rid, when=when, program=_program_from_run_id(rid), commit="", label=rid,
                      result="(results/ only)", csv=f"{day}/{fn}")
             for key, suffix in (("video", ".mp4"), ("reference", "-reference.jpg"), ("log", "-log.json"),
                                 ("flow_video", "-refnow.mp4")):
@@ -416,6 +416,17 @@ def load_results_journals():
                 r["dec_frames"] = f"{day}/{rid}-frames"
             out.append(r)
     return out
+
+
+def _program_from_run_id(rid):
+    """Map a flight folder name to the console program key."""
+    parts = str(rid or "").split("-")
+    prog = parts[2] if len(parts) >= 3 else ""
+    if prog == "wallhover" or "wallhover" in str(rid or ""):
+        return "wall"
+    if prog == "takeoffcal" or "cal" in str(rid or ""):
+        return "cal"
+    return prog or "disk"
 
 
 def load_runs():
@@ -437,7 +448,15 @@ def load_runs():
         # Prefer local JPEG frames for browser replay (OpenCV mp4v is not playable in Chrome).
         if disk.get("frames"):
             j["frames"] = disk["frames"]
+        # A results-only row keeps the folder suffix (wallhover). The program table lists "wall".
+        if j.get("program") in ("", None, "wallhover", "disk") and disk.get("program"):
+            j["program"] = disk["program"]
     runs = list(by_id.values())
+    for r in runs:
+        if r.get("program") == "wallhover" or (
+            r.get("program") in ("", None, "disk") and "wallhover" in str(r.get("id") or "")
+        ):
+            r["program"] = "wall"
     runs.sort(key=lambda r: (r.get("when") or "", r.get("id") or ""))
     return runs
 
@@ -869,6 +888,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
  table.dtab tr{cursor:pointer}table.dtab tr:hover td{background:#232c3d}table.dtab tr.sel td{background:#2f3d24}
  table.dtab td.bad{color:#f25757;font-weight:700}table.dtab td.newref{color:#f0b429;font-weight:700}
  .dtab tr.ground td{background:#3a1d1d}.dtab tr.air td{background:#173a24}.dtab tr.sel td{outline:2px solid #7fb0ff}
+ #runt{display:none;margin-top:4px;font-size:28px;font-weight:700;color:#f0b429;direction:ltr;font-family:Consolas,monospace}
 </style></head><body><div class="page">
 <div class="bar">
  <select id="prog" style="display:none"></select>
@@ -898,7 +918,7 @@ PAGE = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><
   <input id="rpos" type="range" min="0" max="1000" value="0" style="flex:1;width:auto" oninput="const v=$('rv'); if(isFinite(v.duration)) v.currentTime=this.value/1000*v.duration">
   <span id="rtime" class="num" style="min-width:90px"></span>
  </div></div>
- <div class="card"><div id="status">מתחבר...</div>
+ <div class="card"><div id="status">מתחבר...</div><div id="runt"></div>
   <h2>הריצה הנוכחית</h2><div class="kv" id="cur"></div>
   <h2 style="margin-top:10px">מה הקוד פוקד עכשיו</h2><div id="mix"></div>
   <h2 style="margin-top:10px">הקופסה השחורה</h2><div class="kv" id="tele"></div>
@@ -967,12 +987,37 @@ if(VIEW){                // the server page opened on the PC that runs the conso
   .then(j=>{ if(j&&j.console){ API='http://localhost:8765'; VIEW=false; $('cam').src=API+'/stream'; lastProgs=''; } })
   .catch(()=>{}).finally(()=>{ if(VIEW) viewOnly(); document.querySelectorAll('button').forEach(b=>b.style.visibility=''); });
 }
+let runT0=null, runClockSaw=false, runClockTimer=0;
+function paintRunT(){
+ const el=$('runt'); if(!el) return;
+ if(runT0==null){ el.style.display='none'; el.textContent=''; return; }
+ el.style.display='block';
+ el.textContent='t '+((performance.now()-runT0)/1000).toFixed(2);
+}
+function startRunClock(){
+ runT0=performance.now(); runClockSaw=false;
+ const started=runT0;
+ paintRunT();
+ if(!runClockTimer) runClockTimer=setInterval(paintRunT,50);
+ setTimeout(()=>{ if(runT0===started && !runClockSaw && !isRunning) stopRunClock(); }, 8000);
+}
+function stopRunClock(){
+ runT0=null; runClockSaw=false;
+ if(runClockTimer){ clearInterval(runClockTimer); runClockTimer=0; }
+ paintRunT();
+}
+function noteRunClock(running){
+ if(runT0==null) return;
+ if(running) runClockSaw=true;
+ else if(runClockSaw) stopRunClock();
+}
 function runStop(){
  if(mode==='replay'){ const v=$('rv'); if(v.paused&&!stepTimer) playPause(); else live(); return; }   // Play, or Stop = back to live
  if(VIEW) return;
  if(isRunning){ key('land'); return; }
  if($('prog').value){
   const thr=parseInt(($('takeoff_thr')&&$('takeoff_thr').value)||'',10);
+  startRunClock();
   post('/fly',{program:$('prog').value, takeoff_thr:Number.isFinite(thr)?thr:undefined});
  }
 }
@@ -1170,14 +1215,19 @@ function pickProg(k){                                    // choose the program t
  // Do not exit replay here — browsing programs/logs must work offline without killing playback.
  drawProgs();
 }
+function runProgram(x){
+ const p=(x&&x.program)||'';
+ if(p==='wallhover'||(!p&&String((x&&x.id)||'').indexOf('wallhover')>=0)) return 'wall';
+ return p;
+}
 function drawProgs(){
  const rows=PROGS.slice(), known=new Set(rows.map(p=>p.key));
- RUNS.forEach(x=>{ if(!known.has(x.program)){ known.add(x.program); rows.push({key:x.program,sha:x.commit||x.program,time:'',epoch:0,who:'',desc:x.label,old:true}); } });
+ RUNS.forEach(x=>{ const prog=runProgram(x); if(!known.has(prog)){ known.add(prog); rows.push({key:prog,sha:x.commit||prog,time:'',epoch:0,who:'',desc:x.label,old:true}); } });
  const sel=$('prog').value;
  $('selp').textContent=(()=>{ const p=rows.find(p=>p.key===sel); return p?('נבחרה: '+p.sha+' | '+p.time+' | '+p.who+' | '+p.desc):''; })();
  let h='';
  rows.forEach(p=>{
-  const rr=RUNS.map((x,i)=>[x,i]).filter(([x])=>x.program===p.key);
+  const rr=RUNS.map((x,i)=>[x,i]).filter(([x])=>runProgram(x)===p.key);
   const best=rr.length?Math.max(...rr.map(([x])=>held(x))):0, last=rr.length?rr[rr.length-1][0]:null;
   const canRun=!p.old;
   h+='<tr class="pr'+(p.key===sel&&canRun?' sel':'')+'" data-k="'+esc(p.key)+'" onclick="pickProg(this.dataset.k)"><td class="num">'+(openP===p.key?'▾ ':'▸ ')+esc(p.sha)+'</td><td class="num">'+esc(p.time)+'</td><td>'+esc(p.who)+'</td><td>'+esc(p.desc)+(p.old?' <span class="mixnote">(גרסה ישנה, להיסטוריה)</span>':'')+'</td>'+
@@ -1264,6 +1314,7 @@ async function tick(){
 
   const ok=s.drone_age<2&&s.video_age<2, c=s.current;
   isRunning=s.running;
+  noteRunClock(s.running);
   if(s.running&&mode==='replay'&&!DECMODE) live();                   // a run started: back to the live picture
   if(mode==='replay'){
     const playing=useFrames?framePlaying:(!$('rv').paused||!!stepTimer);

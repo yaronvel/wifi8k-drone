@@ -82,6 +82,24 @@ class PostTakeoffThrGuardTests(unittest.TestCase):
         _r, _p, thr = core._compute_applied(st)
         self.assertEqual(thr, 12)  # float floor — attitude priority while held
 
+    def test_current_eq_ref_hold_keeps_altitude_cut(self):
+        """Scale-loss rekey holds roll/pitch, but y is unchanged so the cut stays."""
+        core = self._core()
+        st = core.state
+        st.sticks_hold_active = True
+        st.sticks_hold_reason = "current_eq_ref"
+        st.held_roll = -1
+        st.held_pitch = -44
+        st.held_thr = -36
+        st.cmd_thr_pd = -55
+        st.cmd_thr_att = 8
+        st.cmd_info = {"alt_cut_allow": 1.0}
+        _r, _p, thr = core._compute_applied(st)
+        self.assertEqual(thr, -36)
+        core._enter_sticks_hold(st, "current_eq_ref")
+        self.assertEqual(st.cmd_thr_pd, -55)
+        self.assertEqual(st.cmd_thr_att, 8)
+
     def test_stick_hold_still_clamps_hard_min_when_attitude_idle(self):
         core = self._core()
         st = core.state

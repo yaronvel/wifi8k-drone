@@ -6,6 +6,7 @@ Camera, vision worker, UDP, disk and Git stay outside this module.
 from __future__ import annotations
 
 import math
+import os
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -17,6 +18,9 @@ from wall_hover_vision import PoseMode, TrackingState
 
 # Timing (do not raise to paper over bugs)
 CONTROL_PERIOD_S = 0.02
+# Default HOLD cap on |throttle change| from one camera frame to the next.
+# Override with env MAX_THR_CHANGE (absolute stick units, >= 0).
+THR_SLEW_PER_DECISION = 20
 MEASUREMENT_STALE_MS = 250.0
 TRACK_LOST_LAND_S = 1.0
 REF_ACQUIRE_TIMEOUT_S = 8.0
@@ -66,6 +70,7 @@ class Phase(str, Enum):
     STOP_CLIMB = "stop_climb"
     HOLD = "hold"
     DEGRADED_HOVER = "degraded_hover"
+    LAND = "land"
 
 
 # One-way flight progression rank (higher = later). TAKEOFF and TAKEOFF_WALL share a rank.
@@ -80,6 +85,7 @@ _PHASE_RANK = {
     Phase.STOP_CLIMB: 5,
     Phase.HOLD: 6,
     Phase.DEGRADED_HOVER: 6,
+    Phase.LAND: 7,
 }
 _HOVER_PEER_PHASES = frozenset({Phase.STOP_CLIMB, Phase.HOLD, Phase.DEGRADED_HOVER})
 
@@ -296,6 +302,14 @@ class FlightState:
     held_roll: int = 0
     held_pitch: int = 0
     held_thr: int = 0
+    # Throttle actually emitted on the previous decision. None until the first one.
+    last_decision_thr: Optional[int] = None
+    # Latest camera/measurement frame seen by the controller. -1 until one arrives.
+    last_meas_frame_id: int = -1
+    # Frame id whose throttle window is currently open, and the throttle that
+    # window is measured from (the previous frame's emitted throttle).
+    thr_limit_frame_id: int = -1
+    thr_frame_base: Optional[int] = None
     sticks_hold_active: bool = False
     sticks_hold_reason: str = ""
     relative_damping_active: bool = False
@@ -520,6 +534,10 @@ class FlightCore:
         st.alt_locked = False
         st.y_baseline = 0.0
         st.last_scale_pitch = None
+        st.last_decision_thr = None
+        st.last_meas_frame_id = -1
+        st.thr_limit_frame_id = -1
+        st.thr_frame_base = None
         self.ctrl.reset_motion()
 
     def init_post_arm_for_replay(self, now: float, *, origin_capture_t: Optional[float] = None) -> None:
@@ -590,6 +608,10 @@ class FlightCore:
         st.safety = safety
         st.t_land_decision = now - st.t0
         st.landing_trigger_reason = str(reason or "")
+        if safety == SafetyAction.LAND:
+            # Land is terminal for the flight controller. The runtime keeps
+            # sending the land command; later ticks must not resume hover.
+            st.phase = Phase.LAND
         if st.degraded_hover_active and safety == SafetyAction.LAND:
             st.degraded_hover_exit_reason = st.degraded_hover_exit_reason or f"land:{reason}"
         if "no usable" in reason or "tracking" in reason or "measurement" in reason or "reference loss" in reason or "camera freeze" in reason:
@@ -991,6 +1013,15 @@ class FlightCore:
             return True
         return fid != rid
 
+    def _hold_keeps_altitude(self, st: FlightState) -> bool:
+        """Identity rekey frames still have a continuous y, so keep the altitude cut.
+
+        ``current_eq_ref`` means the current picture is the new reference, not that
+        altitude was lost. Zeroing thr_alt there made one-frame throttle snaps
+        (20261219-101027 frame 1021: thr_alt_raw stayed -64 while thr_alt→0).
+        """
+        return str(st.sticks_hold_reason or "") == "current_eq_ref"
+
     def _enter_sticks_hold(self, st: FlightState, reason: str) -> None:
         if not self._stick_hold_applicable(st):
             return
@@ -1000,8 +1031,9 @@ class FlightCore:
         st.cmd_fresh = True
         st.cmd_roll = int(st.held_roll)
         st.cmd_pitch = int(st.held_pitch)
-        st.cmd_thr_pd = 0
-        st.cmd_thr_att = 0
+        if not self._hold_keeps_altitude(st):
+            st.cmd_thr_pd = 0
+            st.cmd_thr_att = 0
         st.attitude_suppress_reason = st.sticks_hold_reason
 
     def _clear_sticks_hold(self, st: FlightState) -> None:
@@ -1177,6 +1209,10 @@ class FlightCore:
         if ev.key == b" ":
             self._terminate(st, now, "stop", SafetyAction.EMERGENCY)
             return self._decision(st, now, note="SPACE")
+        if st.safety == SafetyAction.LAND and st.reason:
+            # Stay in land. A later key or measurement must not resume hover.
+            st.phase = Phase.LAND
+            return self._decision(st, now)
         if ev.key is not None:
             self._terminate(st, now, "key: land", SafetyAction.LAND)
             return self._decision(st, now)
@@ -1248,6 +1284,12 @@ class FlightCore:
 
         snap = ev.new_snap if ev.new_snap is not None else ev.latest_snap
         meas = snap.measurement if snap is not None else None
+        if meas is not None:
+            fid = int(getattr(meas, "frame_id", -1) or -1)
+            if fid < 0:
+                fid = int(getattr(meas, "camera_frame_id", -1) or -1)
+            if fid >= 0:
+                st.last_meas_frame_id = fid
 
         if new_valid and meas is not None:
             # Reject future / out-of-order captures for watchdog freshness.
@@ -2406,8 +2448,9 @@ class FlightCore:
         """Outside takeoff: clamp thr to ±thr_*_after_takeoff; with attitude demand,
         keep at least float/hover unless alt_cut_allow.
 
-        force_block_alt_cut: used while sticks are held — a frozen allow=1 must not keep
-        cutting thr under held pitch/roll (decisions 197–204 on 200731).
+        force_block_alt_cut: used while sticks are held after vision loss — a frozen
+        allow=1 must not keep cutting thr under held pitch/roll (decisions 197–204
+        on 200731). current_eq_ref holds keep the last altitude cut.
         """
         if not (st.armed and st.post_arm_ok and st.initial_climb_started):
             return int(round(thr))
@@ -2427,6 +2470,9 @@ class FlightCore:
     def _compute_applied(self, st: FlightState) -> Tuple[int, int, int]:
         """Final stick offsets from cached base PD + close_extra + phase thr (idempotent)."""
         cfg = self.cfg
+        if st.phase == Phase.LAND or st.safety == SafetyAction.LAND:
+            st.thr_phase_base = 0.0
+            return 0, 0, 0
         if st.phase == Phase.ARMING and st.arm_i < len(cfg.arm_steps):
             st.thr_phase_base = float(int(cfg.arm_steps[st.arm_i][0]) - 128)
             return 0, 0, int(st.thr_phase_base)
@@ -2436,10 +2482,14 @@ class FlightCore:
         # Freeze last thr/pitch/roll while waiting for a valid current≠ref match.
         if st.sticks_hold_active and self._stick_hold_applicable(st):
             roll_h, pitch_h = int(st.held_roll), int(st.held_pitch)
-            # No PD while held → alt_cut toggle cannot advance; never privilege a
-            # frozen allow=1 thr cut under nonzero attitude demand.
+            # Vision-loss holds do not refresh PD, so a frozen allow=1 must not
+            # keep cutting under held attitude. current_eq_ref still has the last y.
             thr_h = self._post_takeoff_thr_guards(
-                st, roll_h, pitch_h, float(st.held_thr), force_block_alt_cut=True
+                st,
+                roll_h,
+                pitch_h,
+                float(st.held_thr),
+                force_block_alt_cut=not self._hold_keeps_altitude(st),
             )
             st.thr_phase_base = float(thr_h)
             return roll_h, pitch_h, thr_h
@@ -2532,6 +2582,31 @@ class FlightCore:
             roll = int(max(-75, min(75, roll)))
         return int(roll), int(pitch), thr
 
+    def _limit_thr_decision_step(self, st: FlightState, thr: int) -> int:
+        """In HOLD, cap |throttle change| per camera frame at MAX_THR_CHANGE.
+
+        Other phases send the requested throttle. The previous decision's
+        throttle is still recorded, so the first HOLD decision slews from
+        the value that was actually sent just before hold.
+        Later decisions on the same camera frame stay inside that frame's
+        window. With no frame id, each decision is its own window.
+        """
+        thr = int(thr)
+        prev = st.last_decision_thr
+        if prev is not None and st.phase == Phase.HOLD:
+            step = _max_thr_change()
+            fid = int(st.last_meas_frame_id)
+            if fid >= 0 and fid == int(st.thr_limit_frame_id) and st.thr_frame_base is not None:
+                base = int(st.thr_frame_base)
+            else:
+                base = int(prev)
+                if fid >= 0:
+                    st.thr_limit_frame_id = fid
+                    st.thr_frame_base = base
+            thr = int(max(base - step, min(base + step, thr)))
+        st.last_decision_thr = thr
+        return thr
+
     def _decision(
         self,
         st: FlightState,
@@ -2543,6 +2618,15 @@ class FlightCore:
     ) -> TickDecision:
         self._refresh_local_elapsed(st, now)
         req_r, req_p, req_t = self._compute_applied(st)
+        roll_factor = _positive_env_factor("ROLL_FACTOR")
+        pitch_factor = _positive_env_factor("PITCH_FACTOR")
+        holding = bool(st.sticks_hold_active and self._stick_hold_applicable(st))
+        # Scale the newly decided attitude once. A hold re-emits the already
+        # scaled sticks, so the factors are not applied a second time.
+        if not holding:
+            req_r = _scale_stick_offset(req_r, roll_factor)
+            req_p = _scale_stick_offset(req_p, pitch_factor)
+        req_t = self._limit_thr_decision_step(st, int(req_t))
         rb, pb, tb = 128 + req_r, 128 + req_p, 128 + req_t
         # Snapshot last emitted sticks whenever we are not freezing them.
         if not st.sticks_hold_active:
@@ -2559,6 +2643,8 @@ class FlightCore:
         info["roll"] = float(req_r)
         info["pitch"] = float(req_p)
         info["thr"] = float(req_t)
+        info["roll_factor"] = float(roll_factor)
+        info["pitch_factor"] = float(pitch_factor)
         info["sticks_hold_active"] = 1.0 if st.sticks_hold_active else 0.0
         info["sticks_hold_reason"] = st.sticks_hold_reason
         info["vx"] = st.obs_vx
@@ -2712,6 +2798,39 @@ class FlightCore:
             save_local_reference=save_local_reference,
             try_origin_lock=try_origin_lock,
         )
+
+
+def _max_thr_change() -> int:
+    """Absolute HOLD throttle step allowed per camera frame. Env MAX_THR_CHANGE."""
+    raw = (os.environ.get("MAX_THR_CHANGE") or "").strip()
+    if not raw:
+        return int(THR_SLEW_PER_DECISION)
+    try:
+        value = float(raw)
+    except ValueError:
+        return int(THR_SLEW_PER_DECISION)
+    if not math.isfinite(value) or value < 0.0:
+        return int(THR_SLEW_PER_DECISION)
+    return int(round(value))
+
+
+def _positive_env_factor(name: str, default: float = 1.0) -> float:
+    """Read a positive real factor. Invalid or non-positive values keep the default."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(default)
+    if not math.isfinite(value) or value <= 0.0:
+        return float(default)
+    return float(value)
+
+
+def _scale_stick_offset(value: int, factor: float) -> int:
+    scaled = int(round(float(value) * float(factor)))
+    return int(max(-128, min(127, scaled)))
 
 
 def make_flight_config(**overrides) -> FlightConfig:

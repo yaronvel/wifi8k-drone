@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 import traceback
+from dataclasses import replace
 from typing import Any, Callable, Optional, Tuple
 
 import cv2
@@ -310,7 +311,7 @@ def run_control_loop(
 
     frames_dir = os.path.join(out, "frames")
     log_path = os.path.join(out, "log.csv")
-    log_fp = open(log_path, "w", newline="")
+    log_fp = open(log_path, "w", newline="", buffering=1)
     log = csv.writer(log_fp)
     log.writerow(
         (
@@ -678,7 +679,8 @@ def run_control_loop(
                 # Own the link until engine-off (space). Other keys stay ignored.
                 # Check space / external emergency before re-asserting LAND —
                 # console stop calls emergency() immediately and clears land_hold;
-                # hold_land() must not undo that.
+                # hold_land() must not undo that. Do not leave this loop: camera
+                # ingest, recording, and land-command logging continue below.
                 def _end_land_hold_engine_off(why: str) -> None:
                     nonlocal landing_hold, safety_initiated, safety_t
                     if fly:
@@ -706,18 +708,6 @@ def run_control_loop(
                 if fly and not bool(getattr(drone, "land_hold", False)):
                     _end_land_hold_engine_off("external_emergency")
                     break
-                if now < next_tick:
-                    sleep(min(0.002, max(0.0, next_tick - now)))
-                    continue
-                next_tick = now + CONTROL_PERIOD_S
-                hold = getattr(drone, "hold_land", None)
-                if fly and callable(hold):
-                    hold()
-                elif fly:
-                    with drone.lock:
-                        drone.active = True
-                        drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
-                continue
             if core.state.reason is not None and core.state.safety != SafetyAction.LAND:
                 break
             # Flight time elapsed: land in this loop. Do not return to the caller.
@@ -980,6 +970,78 @@ def run_control_loop(
             ev.new_snap = new_snap
             ev.latest_snap = vision.latest()
 
+            if landing_hold:
+                # Gate / watchdog / land key: stay in the land command forever.
+                # The hover controller does not run again, and the loop does not return.
+                if key == b" ":
+                    if fly:
+                        drone.emergency()
+                    core.state.reason = "stop"
+                    core.state.safety = SafetyAction.EMERGENCY
+                    safety_initiated = True
+                    safety_t = mono()
+                    landing_hold = False
+                    note(f"land hold: engine off at t={safety_t - t_start:.3f}s (space)")
+                    if on_safety_action:
+                        try:
+                            on_safety_action("emergency")
+                        except Exception as exc:
+                            note(f"safety emergency callback failed: {exc!r}")
+                    break
+                if fly and not bool(getattr(drone, "land_hold", False)):
+                    if fly:
+                        drone.emergency()
+                    core.state.reason = "stop"
+                    core.state.safety = SafetyAction.EMERGENCY
+                    landing_hold = False
+                    note(f"land hold: engine off at t={mono() - t_start:.3f}s (external_emergency)")
+                    break
+                hold = getattr(drone, "hold_land", None)
+                if fly and callable(hold):
+                    hold()
+                elif fly:
+                    with drone.lock:
+                        drone.active = True
+                        drone.sticks.update(roll=128, pitch=128, yaw=128, thr=128)
+                core.state.phase = Phase.LAND
+                if last_decision is not None:
+                    info = dict(last_decision.info or {})
+                    info["roll"] = 0.0
+                    info["pitch"] = 0.0
+                    info["thr"] = 0.0
+                    info["landing_trigger_reason"] = (
+                        core.state.landing_trigger_reason or core.state.reason or ""
+                    )
+                    land_decision = replace(
+                        last_decision,
+                        phase=Phase.LAND,
+                        stick_bytes=(128, 128, 128, 128),
+                        req_roll=0,
+                        req_pitch=0,
+                        req_thr=0,
+                        reason=core.state.reason,
+                        safety=SafetyAction.LAND,
+                        info=info,
+                    )
+                    try:
+                        _log_row(
+                            log,
+                            t_rel,
+                            land_decision,
+                            tracker,
+                            ctrl,
+                            now,
+                            last_snap_for_log,
+                            dt_loop,
+                            drone,
+                            timing=timing,
+                            cam_meta=last_cam_meta,
+                        )
+                        log_fp.flush()
+                    except Exception as exc:
+                        note(f"land hold log row failed: {exc!r}")
+                continue
+
             # 2) Flight-control decision.
             t_dec0 = mono()
             decision = core.tick(now, ev)
@@ -1011,6 +1073,10 @@ def run_control_loop(
                     )
                 except Exception as exc:
                     note(f"log row after safety failed: {exc!r}")
+                try:
+                    log_fp.flush()
+                except Exception:
+                    pass
                 if landing_hold or decision.safety == SafetyAction.LAND:
                     continue
                 break

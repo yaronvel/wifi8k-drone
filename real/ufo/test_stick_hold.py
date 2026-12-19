@@ -184,6 +184,46 @@ class StickHoldTests(unittest.TestCase):
         self.assertEqual(core.state.sticks_hold_reason, "new_reference")
         self.assertEqual(d1.stick_bytes, prev)
 
+    def test_current_eq_ref_keeps_altitude_cut(self):
+        """Identity rekey must not drop a still-valid altitude cut for one frame."""
+        core = _hover_core()
+        core.state.ignore_y = False
+        core.state.y_baseline = 0.0
+        s_ref = _local(
+            0.0,
+            1,
+            frame_id=40,
+            ref_id=40,
+            x=10.0,
+            y=80.0,
+            reason="local_reference_acquired",
+            reset=True,
+        )
+        core.tick(0.0, ExternalEvents(new_snap=s_ref, latest_snap=s_ref, worker_ok=True))
+
+        s_cut = _local(0.05, 2, frame_id=41, ref_id=40, x=10.0, y=80.0)
+        d_cut = core.tick(0.05, ExternalEvents(new_snap=s_cut, latest_snap=s_cut, worker_ok=True))
+        self.assertFalse(core.state.sticks_hold_active)
+        self.assertLess(int(core.state.cmd_thr_pd), 0)
+        cut_thr = int(d_cut.req_thr)
+        cut_alt = int(core.state.cmd_thr_pd)
+
+        s_same = _local(
+            0.10,
+            3,
+            frame_id=50,
+            ref_id=50,
+            x=10.0,
+            y=80.0,
+            reason="current_frame_ref_scale_loss",
+        )
+        d_same = core.tick(0.10, ExternalEvents(new_snap=s_same, latest_snap=s_same, worker_ok=True))
+        self.assertTrue(core.state.sticks_hold_active)
+        self.assertEqual(core.state.sticks_hold_reason, "current_eq_ref")
+        self.assertEqual(int(core.state.cmd_thr_pd), cut_alt)
+        self.assertEqual(int(d_same.req_thr), cut_thr)
+        self.assertEqual(float(d_same.info.get("thr_alt", 0.0)), float(cut_alt))
+
     def test_unlocks_on_current_ne_ref_local_match(self):
         core = _hover_core()
         s0 = _abs(0.0, 1, frame_id=10, ref_id=1, x=16.0, y=8.0)

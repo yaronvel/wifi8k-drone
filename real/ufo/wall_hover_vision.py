@@ -1801,6 +1801,70 @@ def _edge_rel_step_ok(held: Optional[float], s_use: float) -> bool:
     return abs(s / h - 1.0) <= float(EDGE_ASYNC_MAX_REL_STEP) + 1e-12
 
 
+def _consecutive_edge_init(matcher) -> Tuple[float, float, float]:
+    """LK incremental pose guess for a consecutive-frame edge comparison."""
+    tracker = getattr(matcher, "_lk_sim2_tracker", None)
+    inc = getattr(tracker, "last_incremental", None) if tracker is not None else None
+    tx = ty = th = 0.0
+    if inc is not None and bool(getattr(inc, "ok", False)):
+        try:
+            dx = float(getattr(inc, "dx", 0.0) or 0.0)
+            dy = float(getattr(inc, "dy", 0.0) or 0.0)
+            if np.isfinite(dx):
+                tx = dx
+            if np.isfinite(dy):
+                ty = dy
+        except (TypeError, ValueError):
+            pass
+        try:
+            th_v = float(getattr(inc, "theta_deg", 0.0) or 0.0)
+            if np.isfinite(th_v):
+                th = th_v
+        except (TypeError, ValueError):
+            pass
+    return float(tx), float(ty), float(th)
+
+
+def _edge_ds_usable(async_res) -> bool:
+    """True when a completed consecutive result carries a finite ds to multiply."""
+    if async_res is None:
+        return False
+    if bool(getattr(async_res, "ds_available", False)):
+        pass
+    elif bool(getattr(async_res, "scale_valid", False)):
+        pass
+    else:
+        return False
+    try:
+        ds = float(getattr(async_res, "scale", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.isfinite(ds) and ds > 1e-6)
+
+
+def _publish_control_scale(
+    matcher,
+    hit: Dict[str, Any],
+    s_use: float,
+    *,
+    conf_s: float,
+    frame_id: int,
+) -> None:
+    from edge_normal_async import record_scale_at_frame
+
+    _set_hit_pose_scale(hit, float(s_use))
+    hit["scale_valid"] = True
+    hit["scale_available"] = True
+    hit["conf_s"] = float(max(0.0, conf_s))
+    try:
+        matcher._last_control_scale = float(s_use)
+        matcher._ds_scale_live = True
+    except Exception:
+        pass
+    if int(frame_id) >= 0:
+        record_scale_at_frame(matcher, frame_id=int(frame_id), s=float(s_use))
+
+
 def _apply_async_edge_normal_scale(
     matcher,
     hit: Dict[str, Any],
@@ -1812,29 +1876,31 @@ def _apply_async_edge_normal_scale(
     capture_t,
     max_age_ms: float = 400.0,
 ) -> Dict[str, Any]:
-    """Non-blocking scale path: LK x/y stay; s updates only from completed edge-normal.
+    """Maintain s by multiplying consecutive ds (async edge, LK fill-in).
 
-    - While edge is pending/invalid: keep last trusted control scale on hit.s (do NOT
-      force s=1); conf_s=0 so the controller holds pitch without a synthetic reset.
-    - Submits the latest frame without waiting.
-    - Records LK frame-to-frame scale hops (last 10). When edge for frame X arrives,
-      control s = edge_X × Π hops(X+1..now).
+    - Submit the latest frame; the worker compares it to the last accepted frame.
+      Dropped frames in the middle are fine: that ds covers the gap.
+    - Use the edge ds even when conf_s=0, as long as a finite ds was estimated.
+    - While waiting, multiply s by the LK+Sim2 hop, clamped to ±2%.
+    - When the edge result returns, ignore LK ds on the covered interval and
+      replace it with the edge ds, then catch up with later LK hops.
     """
     from edge_normal_async import (
         LK_SCALE_DELTA_MAX,
+        LK_SCALE_MAX_REL_STEP,
+        apply_consecutive_edge_ds,
+        clamp_lk_scale_step,
         clear_lk_scale_deltas,
         get_edge_normal_worker,
-        propagate_edge_scale_with_lk_deltas,
         record_lk_scale_delta,
+        record_scale_at_frame,
     )
 
-    # Preserve LK scale only as a diagnostic / propagation aid.
     lk_scale_raw = float(hit.get("raw_s") or hit.get("s") or 1.0)
     if not np.isfinite(lk_scale_raw) or lk_scale_raw <= 1e-6:
         lk_scale_raw = 1.0
     hit["lk_scale_raw"] = lk_scale_raw
 
-    # Hold last edge scale while waiting — never publish a fake s=1.0.
     held = getattr(matcher, "_last_control_scale", None)
     try:
         held_f = float(held) if held is not None else None
@@ -1842,10 +1908,12 @@ def _apply_async_edge_normal_scale(
         held_f = None
     if held_f is None or not np.isfinite(held_f) or held_f <= 1e-6:
         held_f = None
-    _set_hit_pose_scale(hit, held_f if held_f is not None else 1.0)
-    hit["scale_valid"] = False
-    hit["scale_available"] = False
-    hit["conf_s"] = 0.0
+    s_base = held_f if held_f is not None else 1.0
+    live = bool(getattr(matcher, "_ds_scale_live", False))
+    _set_hit_pose_scale(hit, s_base)
+    hit["scale_valid"] = bool(live)
+    hit["scale_available"] = bool(live)
+    hit["conf_s"] = 0.45 if live else 0.0
 
     diag = dict(hit.get("edge_normal_diag") or _empty_edge_normal_diag())
     diag["edge_normal_async"] = 1
@@ -1863,126 +1931,180 @@ def _apply_async_edge_normal_scale(
         rid = int(ref_id) if ref_id is not None else -1
         cap = float(capture_t) if capture_t is not None else 0.0
 
-        # Clear hop ring across reference generations (hops are ref-relative).
         prev_gen = getattr(matcher, "_lk_scale_delta_ref_gen", None)
         if prev_gen is not None and int(prev_gen) != int(ref_gen):
             clear_lk_scale_deltas(matcher)
+            live = False
+            s_base = 1.0
+            held_f = 1.0
+            try:
+                matcher._last_control_scale = 1.0
+                matcher._ds_scale_live = False
+            except Exception:
+                pass
         try:
             matcher._lk_scale_delta_ref_gen = int(ref_gen)
         except Exception:
             pass
 
-        # Record this frame's LK hop before edge may overwrite hit.s.
+        hop = 1.0
+        hop_trusted = False
         if fid >= 0:
-            hop = _lk_hop_scale_delta(matcher, hit)
+            hop = float(_lk_hop_scale_delta(matcher, hit))
+            hop_trusted = abs(float(hop) - 1.0) > 1e-12 or _lk_hop_is_trusted(matcher)
             record_lk_scale_delta(matcher, frame_id=fid, delta=hop)
             diag["lk_scale_hop"] = f"{float(hop):.6f}"
 
-        # Always submit the latest relevant request (never wait).
-        if fid >= 0 and rid >= 0 and ref_gray is not None and cur_gray is not None:
+        init_tx, init_ty, init_th = _consecutive_edge_init(matcher)
+        if hasattr(worker, "ensure_consecutive_chain") and ref_gray is not None and rid >= 0:
+            worker.ensure_consecutive_chain(ref_gray, rid, ref_gen)
+            if getattr(matcher, "_scale_rel_hist", None) in (None, ()) or (
+                hasattr(matcher._scale_rel_hist, "__len__")
+                and len(matcher._scale_rel_hist) == 0
+            ):
+                record_scale_at_frame(matcher, frame_id=rid, s=1.0)
+
+        if fid >= 0 and rid >= 0 and cur_gray is not None:
+            submit_ref = ref_gray if ref_gray is not None else cur_gray
             worker.submit(
                 frame_id=fid,
                 reference_id=rid,
                 reference_generation=ref_gen,
                 capture_t=cap,
-                ref_gray=ref_gray,
+                ref_gray=submit_ref,
                 cur_gray=cur_gray,
                 lk_scale=lk_scale_raw,
-                init_tx=float(hit.get("x") or 0.0),
-                init_ty=float(hit.get("y") or 0.0),
-                init_theta_deg=float(hit.get("theta_ref_deg") or hit.get("theta_deg") or 0.0),
+                init_tx=float(init_tx),
+                init_ty=float(init_ty),
+                init_theta_deg=float(init_th),
             )
 
-        async_res = worker.poll(
-            current_frame_id=fid,
-            reference_id=rid,
-            reference_generation=ref_gen,
-            current_capture_t=cap,
-            max_age_ms=float(max_age_ms),
-            max_age_frames=int(LK_SCALE_DELTA_MAX),
-        )
+        # Consecutive ds stays useful after the old 250 ms freshness window;
+        # LK fill-in is replaced whenever the result actually returns.
+        poll_age_ms = max(float(max_age_ms), 30000.0)
+        applied_raw = getattr(matcher, "_edge_ds_applied_to_id", -1)
+        try:
+            applied_to = int(applied_raw) if applied_raw is not None else -1
+        except (TypeError, ValueError):
+            applied_to = -1
+
+        async_res = None
+        # Drain every completed consecutive pair so a dropped poll cannot lose a ds.
+        for _ in range(16):
+            cand = worker.poll(
+                current_frame_id=fid,
+                reference_id=rid,
+                reference_generation=ref_gen,
+                current_capture_t=cap,
+                max_age_ms=float(poll_age_ms),
+                max_age_frames=max(int(LK_SCALE_DELTA_MAX), 48),
+            )
+            if cand is None:
+                break
+            async_res = cand
+            if not _edge_ds_usable(cand):
+                worker.mark_applied(int(cand.frame_id))
+                continue
+            if int(cand.frame_id) <= applied_to:
+                worker.mark_applied(int(cand.frame_id))
+                continue
+            prev_id = int(getattr(cand, "prev_frame_id", -1) or -1)
+            if prev_id < 0:
+                prev_id = int(cand.frame_id) - 1
+            ds = float(cand.scale)
+            s_use, prop, n_hops = apply_consecutive_edge_ds(
+                matcher,
+                ds=ds,
+                prev_frame_id=prev_id,
+                edge_frame_id=int(cand.frame_id),
+                current_frame_id=int(fid),
+                held=float(getattr(matcher, "_last_control_scale", s_base) or s_base),
+            )
+            raw_conf = float(getattr(cand, "conf_s", 0.0) or 0.0)
+            conf = raw_conf if raw_conf > 0.0 else 0.35
+            age_ms_i = 1000.0 * max(0.0, cap - float(cand.capture_t))
+            if age_ms_i > 0.0 and poll_age_ms > 0.0:
+                conf *= float(max(0.35, 1.0 - 0.5 * (age_ms_i / poll_age_ms)))
+            _publish_control_scale(matcher, hit, s_use, conf_s=conf, frame_id=fid)
+            s_base = float(s_use)
+            applied_to = int(cand.frame_id)
+            try:
+                matcher._edge_ds_applied_to_id = applied_to
+            except Exception:
+                pass
+            worker.mark_applied(applied_to)
+            async_res = cand
+            diag.update(cand.diag or {})
+            diag["edge_normal_used"] = 1
+            diag["edge_normal_invoked"] = 1
+            diag["scale_source"] = "edge_normal_async"
+            diag["edge_normal_async_frame_id"] = int(cand.frame_id)
+            diag["edge_normal_async_prev_frame_id"] = int(prev_id)
+            diag["edge_normal_async_age_ms"] = f"{age_ms_i:.1f}"
+            diag["edge_normal_async_age_frames"] = int(fid) - int(cand.frame_id)
+            diag["edge_normal_async_propagation"] = prop
+            diag["edge_normal_async_lk_hops"] = int(n_hops)
+            diag["edge_normal_async_ds"] = f"{ds:.6f}"
+            diag["edge_normal_async_scale_raw"] = f"{ds:.6f}"
+            diag["edge_normal_async_scale_propagated"] = f"{float(s_use):.6f}"
+            diag["edge_normal_conf_raw"] = f"{raw_conf:.4f}"
+            diag["edge_normal_rejection_reason"] = str(
+                getattr(cand, "rejection_reason", "") or ""
+            )
+            method = str(hit.get("method") or "lk_sim2")
+            if "edge_normal" not in method:
+                hit["method"] = method + "+edge_normal_async"
         diag.update(worker.stats())
 
-        if async_res is not None and async_res.scale_valid:
-            age_frames = int(fid) - int(async_res.frame_id)
-            age_ms = 1000.0 * max(0.0, cap - float(async_res.capture_t))
-            s_use, prop, n_hops = propagate_edge_scale_with_lk_deltas(
-                matcher,
-                edge_scale=float(async_res.scale),
-                edge_frame_id=int(async_res.frame_id),
-                current_frame_id=int(fid),
-                lk_scale_at_edge=float(async_res.lk_scale),
-                lk_scale_now=lk_scale_raw,
-            )
-            if not _edge_rel_step_ok(held_f, s_use):
-                # Keep held relative s; do not let a false basin yank pitch.
-                ratio = (
-                    float(s_use) / float(held_f)
-                    if held_f is not None and float(held_f) > 1e-6
-                    else float(s_use)
-                )
-                diag.update(async_res.diag or {})
-                diag["edge_normal_used"] = 0
-                diag["edge_normal_invoked"] = 1
-                diag["edge_normal_async_frame_id"] = int(async_res.frame_id)
-                diag["edge_normal_async_age_ms"] = f"{age_ms:.1f}"
-                diag["edge_normal_async_age_frames"] = int(age_frames)
-                diag["edge_normal_async_propagation"] = prop
-                diag["edge_normal_async_lk_hops"] = int(n_hops)
-                diag["edge_normal_async_scale_raw"] = f"{float(async_res.scale):.6f}"
-                diag["edge_normal_async_scale_propagated"] = f"{float(s_use):.6f}"
-                diag["edge_normal_rejection_reason"] = (
-                    f"rel_step={ratio:.4f}>1±{float(EDGE_ASYNC_MAX_REL_STEP):.2f}"
-                )
-                diag["scale_source"] = (
-                    "held_pending_edge_normal_async"
-                    if held_f is not None
-                    else "pending_edge_normal_async"
-                )
-                worker.mark_applied(int(async_res.frame_id))
-            else:
-                # Mild conf decay with age so pitch does not cling to a stale depth fix.
-                conf = float(async_res.conf_s)
-                if age_ms > 0.0 and max_age_ms > 0.0:
-                    conf *= float(max(0.35, 1.0 - 0.5 * (age_ms / max_age_ms)))
-                _set_hit_pose_scale(hit, s_use)
+        new_edge = bool(diag.get("edge_normal_used"))
+
+        if not new_edge:
+            # Fill the async gap with the clamped LK hop.
+            if hop_trusted and fid >= 0:
+                s_lk = float(clamp_lk_scale_step(s_base, float(s_base) * float(hop)))
+                lk_conf = 0.45
+                inc = getattr(tracker, "last_incremental", None) if tracker is not None else None
+                if inc is not None:
+                    try:
+                        lk_conf = float(getattr(inc, "conf_s", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        lk_conf = 0.0
+                    if lk_conf <= 0.0:
+                        lk_conf = 0.45
+                _publish_control_scale(matcher, hit, s_lk, conf_s=lk_conf, frame_id=fid)
+                diag["scale_source"] = "lk_sim2_ds"
+                diag["lk_scale_step_clamped"] = f"{float(s_lk):.6f}"
+                diag["lk_scale_max_rel_step"] = f"{float(LK_SCALE_MAX_REL_STEP):.4f}"
+                live = True
+            elif live and fid >= 0:
+                record_scale_at_frame(matcher, frame_id=fid, s=float(s_base))
                 hit["scale_valid"] = True
                 hit["scale_available"] = True
-                hit["conf_s"] = float(conf)
-                try:
-                    matcher._last_control_scale = float(s_use)
-                except Exception:
-                    pass
-                diag.update(async_res.diag or {})
-                diag["edge_normal_used"] = 1
-                diag["edge_normal_invoked"] = 1
-                diag["scale_source"] = "edge_normal_async"
-                diag["edge_normal_async_frame_id"] = int(async_res.frame_id)
-                diag["edge_normal_async_age_ms"] = f"{age_ms:.1f}"
-                diag["edge_normal_async_age_frames"] = int(age_frames)
-                diag["edge_normal_async_propagation"] = prop
-                diag["edge_normal_async_lk_hops"] = int(n_hops)
-                diag["edge_normal_async_scale_raw"] = f"{float(async_res.scale):.6f}"
-                diag["edge_normal_async_scale_propagated"] = f"{float(s_use):.6f}"
-                diag["edge_normal_rejection_reason"] = ""
-                method = str(hit.get("method") or "lk_sim2")
-                if "edge_normal" not in method:
-                    hit["method"] = method + "+edge_normal_async"
-                worker.mark_applied(int(async_res.frame_id))
-        else:
+                hit["conf_s"] = 0.45
+                diag["scale_source"] = "held_lk_or_edge_ds"
+
             why = ""
-            if async_res is not None and not async_res.scale_valid:
+            if async_res is not None and not _edge_ds_usable(async_res):
                 why = str(async_res.rejection_reason or "edge_normal_invalid")
+            elif async_res is not None and int(async_res.frame_id) <= applied_to:
+                why = "async_already_applied"
             else:
                 why = "async_pending"
-            diag["edge_normal_rejection_reason"] = why
-            diag["scale_source"] = (
-                "held_pending_edge_normal_async"
-                if held_f is not None
-                else "pending_edge_normal_async"
-            )
+            if not hop_trusted:
+                diag["edge_normal_rejection_reason"] = why
+                if diag.get("scale_source") in (
+                    "pending_edge_normal_async",
+                    "held_lk_or_edge_ds",
+                ):
+                    if not live:
+                        diag["scale_source"] = (
+                            "held_pending_edge_normal_async"
+                            if held_f is not None
+                            else "pending_edge_normal_async"
+                        )
+            else:
+                diag["edge_normal_rejection_reason"] = why
             diag["edge_normal_used"] = 0
-            # Keep last completed diag bits for CSV visibility when available.
             if async_res is not None:
                 diag["edge_normal_invoked"] = 1
                 diag["edge_normal_ms"] = f"{float(async_res.processing_ms):.2f}"
@@ -2003,6 +2125,16 @@ def _apply_async_edge_normal_scale(
             pass
         hit["edge_normal_diag"] = diag
     return hit
+
+
+def _lk_hop_is_trusted(matcher) -> bool:
+    tracker = getattr(matcher, "_lk_sim2_tracker", None)
+    inc = getattr(tracker, "last_incremental", None) if tracker is not None else None
+    return bool(
+        inc is not None
+        and bool(getattr(inc, "ok", False))
+        and bool(getattr(inc, "scale_valid", False))
+    )
 
 
 def _lk_sim2_result_to_hit(res, *, n_det: int = 0) -> Optional[Dict[str, Any]]:
@@ -2286,7 +2418,7 @@ def _finish_lk_sim2_hit(
     """Edge-normal + projection post-process shared by live LK and XY hop coast."""
 
     # Edge-normal: never block the LK primary path (WIFI8K_LK_SIM2_EDGE_NORMAL).
-    # async (default): edge-normal owns controller s; LK keeps x/y on the fast path.
+    # async (default): consecutive edge ds owns s when it returns; LK fills the gaps.
     edge_mode = "async"
     max_age_ms = 250.0
     try:
@@ -3276,6 +3408,8 @@ class ReferenceTracker:
 
                 clear_lk_scale_deltas(self.matcher)
                 self.matcher._last_control_scale = 1.0
+                self.matcher._ds_scale_live = False
+                self.matcher._edge_ds_applied_to_id = -1
             except Exception:
                 pass
             self._clear_soft_candidate("origin_lock", count_reject=False)
@@ -3288,6 +3422,17 @@ class ReferenceTracker:
             self.consecutive_failures = 0
             self.history.clear()
             self._sync_lk_sim2_reference(g, fid, capture_t)
+            try:
+                from edge_normal_async import get_edge_normal_worker, record_scale_at_frame
+
+                ref_gen = int(getattr(self.lk_sim2, "reference_generation", 0) or 0)
+                record_scale_at_frame(self.matcher, frame_id=int(fid), s=1.0)
+                worker = get_edge_normal_worker()
+                if hasattr(worker, "seed_consecutive_chain"):
+                    worker.seed_consecutive_chain(g, int(fid), ref_gen)
+                self.matcher._lk_scale_delta_ref_gen = ref_gen
+            except Exception:
+                pass
             sharp = image_sharpness(g)
             self.current_ref_sharpness = float(sharp)
             self.current_ref_quality_tier = sharpness_tier(sharp)
@@ -4239,13 +4384,24 @@ class ReferenceTracker:
         """
         self._sync_lk_sim2_reference(gray, frame_id, capture_t)
         try:
-            from edge_normal_async import clear_lk_scale_deltas
+            from edge_normal_async import (
+                clear_lk_scale_deltas,
+                get_edge_normal_worker,
+                record_scale_at_frame,
+            )
 
             clear_lk_scale_deltas(self.matcher)
+            ref_gen = int(getattr(self.lk_sim2, "reference_generation", 0) or 0)
+            record_scale_at_frame(self.matcher, frame_id=int(frame_id), s=1.0)
+            worker = get_edge_normal_worker()
+            if hasattr(worker, "seed_consecutive_chain"):
+                worker.seed_consecutive_chain(gray, int(frame_id), ref_gen)
         except Exception:
             pass
         try:
             self.matcher._last_control_scale = 1.0
+            self.matcher._ds_scale_live = False
+            self.matcher._edge_ds_applied_to_id = -1
             self.matcher._lk_scale_delta_ref_gen = int(
                 getattr(self.lk_sim2, "reference_generation", 0) or 0
             )
@@ -5808,9 +5964,9 @@ class ReferenceTracker:
     def _local_xy_s_from_hit(self, hit: Dict[str, Any]) -> Tuple[float, float, float, float]:
         """Carry-seed additive publish: x=seed+dx, y=seed+dy, s=seed*s_rel.
 
-        Returns (x, y, s, conf_s_scale_factor). Edge-owned scale uses hit.s when valid.
-        When scale is unavailable (pending edge / hold_reject), keep last published s
-        — do not collapse to seed*1.0 (decision #166: 1.079→0.994 with no scene change).
+        Returns (x, y, s, conf_s_scale_factor). Integrated ds scale uses hit.s when valid.
+        When scale is unavailable, keep last published s — do not collapse to seed*1.0
+        (decision #166: 1.079→0.994 with no scene change).
         """
         dx = float(hit.get("x", 0.0) or 0.0)
         dy = float(hit.get("y", 0.0) or 0.0)
@@ -7680,9 +7836,35 @@ class ReferenceTracker:
                     immediate_triggered=bool(self.force_immediate_local),
                     immediate_reason=immediate_reason,
                 )
+                self._annotate_ecc_fields(m, deadline_exceeded=False)
+                # Edge scale is consecutive-frame and does not need this ref.
+                # XY loss still counts toward replacing the local picture.
+                xy_failed = abs(float(conf_x_out)) <= 1e-12 and abs(float(conf_y_out)) <= 1e-12
+                if xy_failed and not budget_skipped:
+                    why = str(fail_why or "")
+                    if not self._local_failure_counts_toward_replace(why):
+                        why = "xy_tracking_failed"
+                    lost = self._note_local_match_failure(fid, capture_t, why)
+                    if lost and (self.allow_ref_archive or self.allow_local_acquisition):
+                        self._mint_current_frame_as_ref(
+                            gray=g,
+                            frame_id=fid,
+                            capture_t=capture_t,
+                            reason=f"current_frame_ref_xy_fail_{fid}",
+                            as_absolute=False,
+                        )
+                        self._note_local_match_success(fid, capture_t)
+                        self.consecutive_failures = 0
+                        m.reference_id = int(self.local_ref_id)
+                        m.reference_age_ms = 0.0
+                        m.selected_ref_id = int(self.local_ref_id)
+                        m.reference_change_reason = self.ref_change_reason
+                        self._set_state(TrackingState.DEGRADED, "current_frame_ref_xy_fail")
+                        m.tracking_state = self.state
+                elif (not xy_failed) and (not budget_skipped):
+                    self._note_local_match_success(fid, capture_t)
                 self._annotate_local_fields(m, capture_t)
                 self._annotate_reference_roles(m, capture_t)
-                self._annotate_ecc_fields(m, deadline_exceeded=False)
                 self.history.append(
                     FrameRecord(
                         frame_id=fid,

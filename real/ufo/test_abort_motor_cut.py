@@ -70,7 +70,7 @@ class TestAbortCutsMotors(unittest.TestCase):
             return real_tick(self, now, ev)
 
         with mock.patch.object(FlightCore, "tick", tick):
-            reason, _, _, safety, _ = run_flight(video, drone, secs=2.0, fly=True)
+            reason, out_dir, _, safety, _ = run_flight(video, drone, secs=2.0, fly=True)
         stop.set()
         self.assertEqual(reason, ABORT)
         self.assertEqual(drone.emergencies, 0)
@@ -78,6 +78,15 @@ class TestAbortCutsMotors(unittest.TestCase):
         self.assertEqual(drone.sticks["thr"], 128)
         self.assertTrue(drone.land_hold)
         self.assertEqual([k for _, k in safety], ["land_hold"])
+        import csv
+        import os
+
+        with open(os.path.join(out_dir, "log.csv"), newline="") as f:
+            rows = list(csv.DictReader(f))
+        land_rows = [r for r in rows if r.get("phase") == "land"]
+        self.assertGreaterEqual(len(land_rows), 1)
+        self.assertEqual(land_rows[-1].get("landing_trigger_reason"), ABORT)
+        self.assertEqual(land_rows[-1].get("thr"), "0")
 
     def test_land_hold_space_cuts_motors_and_exits(self):
         drone, video, keys, stop = MockDrone(), MockVideo(), MockKeys(), threading.Event()

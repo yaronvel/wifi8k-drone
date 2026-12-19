@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import unittest
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -77,6 +79,8 @@ class _FakeAsyncRes:
         frame_id: int = 10,
         capture_t: float = 1.0,
         lk_scale: float = 1.0,
+        prev_frame_id: int = -1,
+        ds_available: Optional[bool] = None,
     ):
         self.frame_id = int(frame_id)
         self.capture_t = float(capture_t)
@@ -84,8 +88,10 @@ class _FakeAsyncRes:
         self.scale_valid = bool(scale_valid)
         self.conf_s = float(conf_s)
         self.lk_scale = float(lk_scale)
+        self.prev_frame_id = int(prev_frame_id)
+        self.ds_available = bool(scale_valid) if ds_available is None else bool(ds_available)
         self.processing_ms = 5.0
-        self.rejection_reason = ""
+        self.rejection_reason = "" if (scale_valid or self.ds_available) else "edge_normal_invalid"
         self.diag = {
             "edge_normal_scale": f"{scale:.6f}",
             "edge_normal_scale_valid": int(scale_valid),
@@ -336,14 +342,15 @@ class EdgeAsyncControlScaleTests(unittest.TestCase):
             )
         self.assertTrue(hit["scale_valid"])
         # Current frame also records hop 1.02 from last_incremental (replaces ring 12).
+        # Consecutive ds 1.05 at frame 10, then LK hops 11 and 12.
         self.assertAlmostEqual(hit["s"], 1.05 * 1.01 * 1.02, places=5)
-        self.assertEqual(
-            hit["edge_normal_diag"].get("edge_normal_async_propagation"),
-            "lk_frame_deltas",
+        self.assertIn(
+            "lk_after",
+            str(hit["edge_normal_diag"].get("edge_normal_async_propagation") or ""),
         )
 
-    def test_edge_rel_step_gate_rejects_104943_style_drop(self):
-        """After new-ref hold at 1.0, reject a one-shot 0.88 basin (f307)."""
+    def test_edge_rel_step_gate_helper_still_flags_large_absolute_steps(self):
+        """Helper remains available; consecutive ds is applied even when conf gates fail."""
         self.assertTrue(_edge_rel_step_ok(1.0, 1.08))
         self.assertTrue(_edge_rel_step_ok(1.0, 0.92))
         self.assertFalse(_edge_rel_step_ok(1.0, 0.88))
@@ -351,7 +358,16 @@ class EdgeAsyncControlScaleTests(unittest.TestCase):
         self.assertGreater(EDGE_ASYNC_MAX_REL_STEP, 0.0)
 
         matcher = SimpleNamespace(_last_control_scale=1.0, _lk_sim2_tracker=None)
-        worker = _FakeWorker(_FakeAsyncRes(scale=0.882, conf_s=0.83))
+        worker = _FakeWorker(
+            _FakeAsyncRes(
+                scale=0.97,
+                scale_valid=False,
+                conf_s=0.0,
+                frame_id=307,
+                prev_frame_id=305,
+                ds_available=True,
+            )
+        )
         gray = np.zeros((48, 64), dtype=np.uint8)
         with patch("edge_normal_async.get_edge_normal_worker", return_value=worker):
             hit = _apply_async_edge_normal_scale(
@@ -363,16 +379,13 @@ class EdgeAsyncControlScaleTests(unittest.TestCase):
                 ref_id=305,
                 capture_t=9.04,
             )
-        self.assertFalse(hit["scale_valid"])
-        self.assertFalse(hit["scale_available"])
-        self.assertEqual(hit["conf_s"], 0.0)
-        self.assertAlmostEqual(hit["s"], 1.0, places=5)
-        self.assertAlmostEqual(matcher._last_control_scale, 1.0, places=5)
-        why = str(hit["edge_normal_diag"].get("edge_normal_rejection_reason") or "")
-        self.assertIn("rel_step=", why)
+        self.assertTrue(hit["scale_valid"])
+        self.assertGreater(hit["conf_s"], 0.0)
+        self.assertAlmostEqual(hit["s"], 0.97, places=5)
+        self.assertAlmostEqual(matcher._last_control_scale, 0.97, places=5)
         self.assertEqual(
             hit["edge_normal_diag"].get("scale_source"),
-            "held_pending_edge_normal_async",
+            "edge_normal_async",
         )
 
     def test_local_activate_resets_relative_scale_hold(self):
@@ -739,6 +752,156 @@ class EdgeAsyncControlScaleTests(unittest.TestCase):
         _x, _y, s_edge, cf_e = tr._local_xy_s_from_hit(hit_edge)
         self.assertGreater(cf_e, 0.0)
         self.assertAlmostEqual(s_edge, 1.08, places=5)
+
+    def test_pending_edge_multiplies_clamped_lk_ds(self):
+        matcher = SimpleNamespace(
+            _last_control_scale=1.08,
+            _ds_scale_live=True,
+            _lk_sim2_tracker=SimpleNamespace(
+                reference_generation=1,
+                last_incremental=SimpleNamespace(
+                    ok=True, scale_valid=True, scale_raw=1.05, conf_s=0.7
+                ),
+            ),
+        )
+        worker = _FakeWorker(None)
+        gray = np.zeros((48, 64), dtype=np.uint8)
+        with patch("edge_normal_async.get_edge_normal_worker", return_value=worker):
+            hit = _apply_async_edge_normal_scale(
+                matcher,
+                _hit(1.0),
+                gray,
+                gray,
+                frame_id=11,
+                ref_id=1,
+                capture_t=1.05,
+            )
+        self.assertTrue(hit["scale_valid"])
+        self.assertGreater(hit["conf_s"], 0.0)
+        # 1.05 hop is above the ±2% LK cap.
+        self.assertAlmostEqual(hit["s"], 1.08 * 1.02, places=5)
+        self.assertEqual(hit["edge_normal_diag"].get("scale_source"), "lk_sim2_ds")
+
+    def test_late_edge_ds_replaces_lk_interval(self):
+        """Edge ds for 10→12 replaces LK hops on that interval; later hops stay."""
+        from edge_normal_async import record_scale_at_frame
+
+        matcher = SimpleNamespace(
+            _last_control_scale=1.08 * 1.02 * 1.01,
+            _last_control_scale_fid=13,
+            _ds_scale_live=True,
+            _edge_ds_applied_to_id=10,
+            _lk_sim2_tracker=SimpleNamespace(
+                reference_generation=1,
+                last_incremental=SimpleNamespace(
+                    ok=True, scale_valid=True, scale_raw=1.01, conf_s=0.6
+                ),
+            ),
+        )
+        record_scale_at_frame(matcher, frame_id=10, s=1.08)
+        record_lk_scale_delta(matcher, frame_id=11, delta=1.02)
+        record_lk_scale_delta(matcher, frame_id=12, delta=1.02)
+        record_lk_scale_delta(matcher, frame_id=13, delta=1.01)
+        worker = _FakeWorker(
+            _FakeAsyncRes(
+                scale=1.03,
+                conf_s=0.8,
+                frame_id=12,
+                prev_frame_id=10,
+                capture_t=1.0,
+            )
+        )
+        gray = np.zeros((48, 64), dtype=np.uint8)
+        with patch("edge_normal_async.get_edge_normal_worker", return_value=worker):
+            hit = _apply_async_edge_normal_scale(
+                matcher,
+                _hit(1.0),
+                gray,
+                gray,
+                frame_id=13,
+                ref_id=1,
+                capture_t=1.1,
+            )
+        # s[10] × edge_ds(10→12) × LK hop(13); LK 11 and 12 ignored.
+        self.assertAlmostEqual(hit["s"], 1.08 * 1.03 * 1.01, places=5)
+        self.assertEqual(hit["edge_normal_diag"].get("scale_source"), "edge_normal_async")
+
+
+class ConsecutiveEdgeWorkerTests(unittest.TestCase):
+    def test_worker_compares_last_accepted_frame_when_middle_dropped(self):
+        from edge_normal_async import EdgeNormalAsyncWorker
+        from edge_normal_scale import EdgeNormalScaleResult
+
+        worker = EdgeNormalAsyncWorker()
+        try:
+            g0 = np.zeros((24, 32), dtype=np.uint8)
+            g1 = np.ones((24, 32), dtype=np.uint8)
+            g3 = np.full((24, 32), 3, dtype=np.uint8)
+            worker.seed_consecutive_chain(g0, 10, 1)
+
+            seen = []
+
+            def _fake_est(prev, cur, **kwargs):
+                seen.append((int(prev[0, 0]), int(cur[0, 0])))
+                est = EdgeNormalScaleResult()
+                est.scale = 1.01
+                est.scale_valid = False
+                est.n_measured = 20
+                est.n_inliers = 16
+                est.scale_rejection_reason = "sigma=0.08"
+                est.processing_ms = 1.0
+                return est
+
+            with patch(
+                "edge_normal_scale.estimate_edge_normal_scale", side_effect=_fake_est
+            ):
+                worker.submit(
+                    frame_id=11,
+                    reference_id=10,
+                    reference_generation=1,
+                    capture_t=1.0,
+                    ref_gray=g0,
+                    cur_gray=g1,
+                )
+                # Wait until frame 11 is accepted, then drop 12 by submitting 13.
+                for _ in range(50):
+                    st = worker.stats()
+                    if int(st.get("completed") or 0) >= 1:
+                        break
+                    time.sleep(0.01)
+                worker.submit(
+                    frame_id=13,
+                    reference_id=10,
+                    reference_generation=1,
+                    capture_t=1.1,
+                    ref_gray=g0,
+                    cur_gray=g3,
+                )
+                res = None
+                for _ in range(50):
+                    res = worker.poll(
+                        current_frame_id=13,
+                        reference_id=10,
+                        reference_generation=1,
+                        current_capture_t=1.1,
+                        max_age_ms=5000.0,
+                        max_age_frames=48,
+                    )
+                    if res is None:
+                        time.sleep(0.01)
+                        continue
+                    if int(res.frame_id) != 13:
+                        worker.mark_applied(int(res.frame_id))
+                        continue
+                    break
+            self.assertIsNotNone(res)
+            self.assertEqual(int(res.prev_frame_id), 11)
+            self.assertTrue(res.ds_available)
+            self.assertFalse(res.scale_valid)
+            self.assertAlmostEqual(res.scale, 1.01, places=5)
+            self.assertEqual(seen[-1], (1, 3))
+        finally:
+            worker.shutdown()
 
 
 if __name__ == "__main__":
